@@ -7,3 +7,6 @@ data/summary_rebuilt_test.json
 # Python cache
 __pycache__/
 *.py[cod]
+
+# Spark and Sedona virtual environment
+.venv-spark/
