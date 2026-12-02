@@ -10,3 +10,6 @@ __pycache__/
 
 # Spark and Sedona virtual environment
 .venv-spark/
+
+# Local virtual environments
+.venv-*/
