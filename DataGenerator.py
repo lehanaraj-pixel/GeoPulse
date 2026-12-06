@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
+from enum import IntEnum
 from pathlib import Path
 
 import numpy as np
@@ -19,17 +20,39 @@ import pyarrow.parquet as pq
 from config import SUPPORTED_RECORD_RANGE, Config, utc_offset_string
 
 GENERATOR_VERSION = "1.0.0"
-R_EARTH_KM = 6371.0088
-KM_PER_DEG = R_EARTH_KM * math.pi / 180.0
-BIG = 1.0e7
+EARTH_RADIUS_KM = 6371.0088
+KM_PER_DEGREE = EARTH_RADIUS_KM * math.pi / 180.0
+INF_DWELL = 1.0e7
 
-(S_HOME0, S_HUB_H_OUT, S_HUB_W_OUT, S_WORK, S_RETAIL1, S_RETAIL2,
- S_HUB_W_BACK, S_HUB_H_BACK, S_HOME_END) = range(9)
-N_SLOTS = 9
-SEG_A_ONLY, SEG_B_ONLY, SEG_BOTH, SEG_NONE = range(4)
-PERSONA_COMMUTER, PERSONA_HYBRID, PERSONA_LOCAL = range(3)
 
-PARQUET_SCHEMA = pa.schema([
+class Slot(IntEnum):
+    HOME_START = 0
+    HUB_HOME_OUT = 1
+    HUB_WORK_OUT = 2
+    WORK = 3
+    RETAIL_1 = 4
+    RETAIL_2 = 5
+    HUB_WORK_BACK = 6
+    HUB_HOME_BACK = 7
+    HOME_END = 8
+
+
+class CustomerSegment(IntEnum):
+    A_ONLY = 0
+    B_ONLY = 1
+    BOTH = 2
+    NONE = 3
+
+
+class Persona(IntEnum):
+    COMMUTER = 0
+    HYBRID = 1
+    LOCAL = 2
+
+
+NUM_SLOTS = len(Slot)
+
+OUTPUT_SCHEMA = pa.schema([
     ("DeviceID", pa.string()),
     ("Latitude", pa.float64()),
     ("Longitude", pa.float64()),
@@ -37,481 +60,640 @@ PARQUET_SCHEMA = pa.schema([
 ])
 
 
-class Projection:
+class GeoProjector:
     def __init__(self, cfg: Config):
-        self.lat0, self.lon0 = cfg.lat_min, cfg.lon_min
-        lat_mid = math.radians((cfg.lat_min + cfg.lat_max) / 2.0)
-        self.ky = KM_PER_DEG
-        self.kx = KM_PER_DEG * math.cos(lat_mid)
-        self.width = (cfg.lon_max - cfg.lon_min) * self.kx
-        self.height = (cfg.lat_max - cfg.lat_min) * self.ky
+        self.origin_lat = cfg.lat_min
+        self.origin_lon = cfg.lon_min
+        mid_lat_rad = math.radians((cfg.lat_min + cfg.lat_max) * 0.5)
+        self.scale_y = KM_PER_DEGREE
+        self.scale_x = KM_PER_DEGREE * math.cos(mid_lat_rad)
+        self.width_km = (cfg.lon_max - cfg.lon_min) * self.scale_x
+        self.height_km = (cfg.lat_max - cfg.lat_min) * self.scale_y
 
-    def to_km(self, lat, lon):
-        return (lon - self.lon0) * self.kx, (lat - self.lat0) * self.ky
+    def latlon_to_xy(self, lat, lon):
+        return (lon - self.origin_lon) * self.scale_x, (lat - self.origin_lat) * self.scale_y
 
-    def to_deg(self, x, y):
-        return self.lat0 + y / self.ky, self.lon0 + x / self.kx
-
-
-def _clip_xy(pts, proj: Projection, margin: float):
-    pts = np.array(pts, dtype=float)
-    pts[..., 0] = np.clip(pts[..., 0], margin, proj.width - margin)
-    pts[..., 1] = np.clip(pts[..., 1], margin, proj.height - margin)
-    return pts
+    def xy_to_latlon(self, x, y):
+        return self.origin_lat + y / self.scale_y, self.origin_lon + x / self.scale_x
 
 
-def _uniform_points(rng, n, proj, margin):
-    return np.column_stack([rng.uniform(margin, proj.width - margin, n),
-                            rng.uniform(margin, proj.height - margin, n)])
+def clamp_coords(points, projector: GeoProjector, margin_km: float) -> np.ndarray:
+    arr = np.array(points, dtype=float)
+    arr[..., 0] = np.clip(arr[..., 0], margin_km, projector.width_km - margin_km)
+    arr[..., 1] = np.clip(arr[..., 1], margin_km, projector.height_km - margin_km)
+    return arr
 
 
-def _ring_points(rng, centres, n, r_lo, r_hi, proj, margin):
-    which = np.arange(n) % len(centres)
-    ang = rng.uniform(0, 2 * np.pi, n)
-    rad = rng.uniform(r_lo, r_hi, n)
-    pts = centres[which] + np.column_stack([rad * np.cos(ang), rad * np.sin(ang)])
-    return _clip_xy(pts, proj, margin)
+def sample_uniform_xy(rng, count: int, projector: GeoProjector, margin_km: float) -> np.ndarray:
+    xs = rng.uniform(margin_km, projector.width_km - margin_km, count)
+    ys = rng.uniform(margin_km, projector.height_km - margin_km, count)
+    return np.column_stack([xs, ys])
 
 
-def _pick_weighted(rng, weights):
-    cdf = np.cumsum(weights, axis=1)
-    cdf /= cdf[:, -1:]
-    u = rng.random((weights.shape[0], 1))
-    return np.minimum((u > cdf).sum(axis=1), weights.shape[1] - 1)
+def sample_ring_xy(rng, centers: np.ndarray, count: int, r_min: float, r_max: float,
+                   projector: GeoProjector, margin_km: float) -> np.ndarray:
+    base = centers[np.arange(count) % len(centers)]
+    theta = rng.uniform(0.0, 2.0 * np.pi, count)
+    radius = rng.uniform(r_min, r_max, count)
+    offset = np.column_stack([radius * np.cos(theta), radius * np.sin(theta)])
+    return clamp_coords(base + offset, projector, margin_km)
 
 
-def make_device_ids(seed: int, start_index: int, n: int) -> np.ndarray:
-    mask64 = (1 << 64) - 1
-    salt = np.uint64((seed * 0x9E3779B97F4A7C15 + 0x632BE59BD9B4E019) & mask64)
-    idx = np.arange(start_index, start_index + n, dtype=np.uint64)
+def weighted_row_sample(rng, weight_matrix: np.ndarray) -> np.ndarray:
+    cumulative = np.cumsum(weight_matrix, axis=1)
+    cumulative /= cumulative[:, -1:]
+    draws = rng.random((weight_matrix.shape[0], 1))
+    return np.minimum((draws > cumulative).sum(axis=1), weight_matrix.shape[1] - 1)
+
+
+def synthesize_device_ids(seed: int, offset: int, count: int) -> np.ndarray:
+    mask = (1 << 64) - 1
+    salt = np.uint64((seed * 0x9E3779B97F4A7C15 + 0x632BE59BD9B4E019) & mask)
+    indices = np.arange(offset, offset + count, dtype=np.uint64)
     with np.errstate(over="ignore"):
-        z = idx + salt
-        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
-        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
-        z = z ^ (z >> np.uint64(31))
-    return np.array([f"DEV_{v:016X}" for v in z.tolist()], dtype=object)
+        val = indices + salt
+        val = (val ^ (val >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        val = (val ^ (val >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        val = val ^ (val >> np.uint64(31))
+    return np.array([f"DEV_{h:016X}" for h in val.tolist()], dtype=object)
 
 
 @dataclass
-class CityLayout:
-    store_xy: np.ndarray
-    res_xy: np.ndarray
-    res_w: np.ndarray
-    work_xy: np.ndarray
-    work_w: np.ndarray
-    hub_xy: np.ndarray
-    other_xy: np.ndarray
-    other_w: np.ndarray
+class UrbanGrid:
+    stores: np.ndarray
+    residential: np.ndarray
+    residential_weights: np.ndarray
+    workplaces: np.ndarray
+    workplace_weights: np.ndarray
+    hubs: np.ndarray
+    other_retail: np.ndarray
+    other_retail_weights: np.ndarray
 
 
-def build_layout(cfg: Config, proj: Projection, rng) -> CityLayout:
-    m = cfg.boundary_margin_km
-    if proj.width <= 2 * m or proj.height <= 2 * m:
+def construct_urban_grid(cfg: Config, projector: GeoProjector, rng) -> UrbanGrid:
+    margin = cfg.boundary_margin_km
+    if projector.width_km <= 2 * margin or projector.height_km <= 2 * margin:
         raise ValueError("City bounding box is too small for the configured boundary_margin_km")
-    store_xy = np.vstack([proj.to_km(*cfg.store_a), proj.to_km(*cfg.store_b)]).astype(float)
 
-    def zone_centres(n):
-        n_near = min(n, int(round(n * cfg.zone_share_near_stores)))
-        near = _ring_points(rng, store_xy, n_near, *cfg.near_store_radius_km, proj, m)
-        far = _uniform_points(rng, n - n_near, proj, m)
-        return np.vstack([near, far])
+    stores = np.vstack([
+        projector.latlon_to_xy(*cfg.store_a),
+        projector.latlon_to_xy(*cfg.store_b),
+    ]).astype(float)
 
-    def weights(n):
-        w = rng.lognormal(0.0, 0.5, n)
-        return w / w.sum()
+    def place_zones(total: int) -> np.ndarray:
+        near_count = min(total, int(round(total * cfg.zone_share_near_stores)))
+        near_pts = sample_ring_xy(rng, stores, near_count, *cfg.near_store_radius_km, projector, margin)
+        far_pts = sample_uniform_xy(rng, total - near_count, projector, margin)
+        return np.vstack([near_pts, far_pts])
 
-    res_xy = zone_centres(cfg.n_residential_zones)
-    work_xy = zone_centres(cfg.n_workplace_zones)
+    def normalized_weights(total: int) -> np.ndarray:
+        raw = rng.lognormal(0.0, 0.5, total)
+        return raw / raw.sum()
 
-    n_h = cfg.n_transport_hubs
-    n_h_near = min(n_h, 2 * cfg.hubs_near_each_store)
-    hub_xy = np.vstack([
-        _ring_points(rng, store_xy, n_h_near, *cfg.hub_near_store_radius_km, proj, m),
-        _uniform_points(rng, n_h - n_h_near, proj, m)])
+    res_pts = place_zones(cfg.n_residential_zones)
+    work_pts = place_zones(cfg.n_workplace_zones)
 
-    other = _uniform_points(rng, cfg.n_other_commercial_centers, proj, m)
+    hub_total = cfg.n_transport_hubs
+    hub_near_count = min(hub_total, 2 * cfg.hubs_near_each_store)
+    hubs = np.vstack([
+        sample_ring_xy(rng, stores, hub_near_count, *cfg.hub_near_store_radius_km, projector, margin),
+        sample_uniform_xy(rng, hub_total - hub_near_count, projector, margin),
+    ])
+
+    other_pts = sample_uniform_xy(rng, cfg.n_other_commercial_centers, projector, margin)
     for _ in range(200):
-        d = np.minimum(np.linalg.norm(other - store_xy[0], axis=1),
-                       np.linalg.norm(other - store_xy[1], axis=1))
-        bad = d < cfg.other_center_min_store_distance_km
-        if not bad.any():
+        min_dist = np.minimum(
+            np.linalg.norm(other_pts - stores[0], axis=1),
+            np.linalg.norm(other_pts - stores[1], axis=1),
+        )
+        too_close = min_dist < cfg.other_center_min_store_distance_km
+        if not too_close.any():
             break
-        other[bad] = _uniform_points(rng, int(bad.sum()), proj, m)
+        other_pts[too_close] = sample_uniform_xy(rng, int(too_close.sum()), projector, margin)
 
-    return CityLayout(store_xy, res_xy, weights(len(res_xy)), work_xy, weights(len(work_xy)),
-                      hub_xy, other, weights(len(other)))
+    return UrbanGrid(
+        stores=stores,
+        residential=res_pts,
+        residential_weights=normalized_weights(len(res_pts)),
+        workplaces=work_pts,
+        workplace_weights=normalized_weights(len(work_pts)),
+        hubs=hubs,
+        other_retail=other_pts,
+        other_retail_weights=normalized_weights(len(other_pts)),
+    )
 
 
 @dataclass
-class Devices:
+class DevicePopulation:
     ids: np.ndarray
-    home: np.ndarray
-    work: np.ndarray
+    home_xy: np.ndarray
+    work_xy: np.ndarray
     persona: np.ndarray
-    hub_home: np.ndarray
-    hub_work: np.ndarray
-    transit: np.ndarray
-    leave_mu: np.ndarray
-    work_dwell_mu: np.ndarray
-    work_dow_mask: np.ndarray
+    home_hub_idx: np.ndarray
+    work_hub_idx: np.ndarray
+    uses_transit: np.ndarray
+    leave_mean_h: np.ndarray
+    work_dwell_mean_h: np.ndarray
+    workday_mask: np.ndarray
     segment: np.ndarray
-    pref_a: np.ndarray
-    visits_per_week: np.ndarray
-    keep_prob: np.ndarray
+    store_a_pref: np.ndarray
+    weekly_visits: np.ndarray
+    ping_keep_prob: np.ndarray
 
 
-class MobilitySimulator:
-    def __init__(self, cfg: Config, proj: Projection, layout: CityLayout):
-        self.cfg, self.proj, self.layout = cfg, proj, layout
-        offset_str, _ = utc_offset_string(cfg)
-        dates = [cfg.start_date + timedelta(days=i) for i in range(cfg.num_days)]
-        hol = set(cfg.holidays)
-        self.day_dow = np.array([d.weekday() for d in dates])
-        self.day_weekend = np.array([d.weekday() >= 5 or d in hol for d in dates])
-        self.day_str = np.array([d.isoformat() for d in dates], dtype=object)
-        self.tod_str = np.array(
-            [f" {s // 3600:02d}:{(s // 60) % 60:02d}:{s % 60:02d}{offset_str}" for s in range(86400)],
-            dtype=object)
-        self.profile = np.asarray(cfg.hourly_ping_activity, dtype=float)
+class TrajectoryEngine:
+    def __init__(self, cfg: Config, projector: GeoProjector, grid: UrbanGrid):
+        self.cfg = cfg
+        self.projector = projector
+        self.grid = grid
 
-    def generate_chunk(self, chunk_idx: int, first_device: int, n_dev: int) -> pd.DataFrame:
-        rng = np.random.default_rng(np.random.SeedSequence([self.cfg.seed, 1, chunk_idx]))
-        devs = self._sample_devices(rng, first_device, n_dev)
-        return self._simulate(rng, devs)
+        tz_offset, _ = utc_offset_string(cfg)
+        sim_dates = [cfg.start_date + timedelta(days=offset) for offset in range(cfg.num_days)]
+        holiday_set = set(cfg.holidays)
 
-    def _sample_devices(self, rng, first_index: int, n: int) -> Devices:
-        cfg, lay, proj = self.cfg, self.layout, self.proj
-        ids = make_device_ids(cfg.seed, first_index, n)
+        self.day_of_week = np.array([d.weekday() for d in sim_dates])
+        self.is_weekend = np.array([d.weekday() >= 5 or d in holiday_set for d in sim_dates])
+        self.date_labels = np.array([d.isoformat() for d in sim_dates], dtype=object)
+        self.time_labels = np.array(
+            [f" {s // 3600:02d}:{(s // 60) % 60:02d}:{s % 60:02d}{tz_offset}" for s in range(86400)],
+            dtype=object,
+        )
+        self.hourly_profile = np.asarray(cfg.hourly_ping_activity, dtype=float)
 
-        zone = rng.choice(len(lay.res_w), size=n, p=lay.res_w)
-        home = _clip_xy(lay.res_xy[zone] + rng.normal(0, cfg.residential_spread_km, (n, 2)), proj, 0.05)
+    def simulate_chunk(self, chunk_id: int, start_idx: int, device_count: int) -> pd.DataFrame:
+        rng = np.random.default_rng(np.random.SeedSequence([self.cfg.seed, 1, chunk_id]))
+        pop = self._create_population(rng, start_idx, device_count)
+        return self._run_simulation(rng, pop)
+
+    def _create_population(self, rng, start_idx: int, n: int) -> DevicePopulation:
+        cfg, grid, proj = self.cfg, self.grid, self.projector
+        ids = synthesize_device_ids(cfg.seed, start_idx, n)
+
+        res_idx = rng.choice(len(grid.residential_weights), size=n, p=grid.residential_weights)
+        home_xy = clamp_coords(
+            grid.residential[res_idx] + rng.normal(0.0, cfg.residential_spread_km, (n, 2)),
+            proj,
+            0.05,
+        )
+
         persona = rng.choice(3, size=n, p=np.asarray(cfg.persona_shares))
-        has_work = persona != PERSONA_LOCAL
+        employed = persona != Persona.LOCAL
 
-        d_hw = np.linalg.norm(home[:, None, :] - lay.work_xy[None, :, :], axis=2)
-        wz = _pick_weighted(rng, lay.work_w[None, :] * np.exp(-d_hw / cfg.workplace_distance_decay_km))
-        work = _clip_xy(lay.work_xy[wz] + rng.normal(0, cfg.workplace_spread_km, (n, 2)), proj, 0.05)
-        work = np.where(has_work[:, None], work, home)
+        dist_hw = np.linalg.norm(home_xy[:, None, :] - grid.workplaces[None, :, :], axis=2)
+        work_idx = weighted_row_sample(
+            rng, grid.workplace_weights[None, :] * np.exp(-dist_hw / cfg.workplace_distance_decay_km)
+        )
+        raw_work = clamp_coords(
+            grid.workplaces[work_idx] + rng.normal(0.0, cfg.workplace_spread_km, (n, 2)),
+            proj,
+            0.05,
+        )
+        work_xy = np.where(employed[:, None], raw_work, home_xy)
 
-        def nearest_hub(xy):
-            return np.linalg.norm(xy[:, None, :] - lay.hub_xy[None, :, :], axis=2).argmin(axis=1)
+        def closest_hub(coords: np.ndarray) -> np.ndarray:
+            return np.linalg.norm(coords[:, None, :] - grid.hubs[None, :, :], axis=2).argmin(axis=1)
 
-        hub_home, hub_work = nearest_hub(home), nearest_hub(work)
-        commute_km = np.abs(home - work).sum(axis=1)
-        transit = (has_work & (rng.random(n) < cfg.transit_share) & (hub_home != hub_work)
-                   & (commute_km >= cfg.transit_min_commute_km))
+        home_hub = closest_hub(home_xy)
+        work_hub = closest_hub(work_xy)
+        manhattan_commute = np.abs(home_xy - work_xy).sum(axis=1)
+        uses_transit = (
+            employed
+            & (rng.random(n) < cfg.transit_share)
+            & (home_hub != work_hub)
+            & (manhattan_commute >= cfg.transit_min_commute_km)
+        )
 
-        leave_mu = np.clip(rng.normal(cfg.weekday_leave_mean_h, cfg.weekday_leave_device_sd_h, n), 6.5, 10.5)
-        work_dwell_mu = np.clip(rng.normal(cfg.work_dwell_mean_h, cfg.work_dwell_device_sd_h, n), 6.0, 10.0)
+        leave_mean = np.clip(rng.normal(cfg.weekday_leave_mean_h, cfg.weekday_leave_device_sd_h, n), 6.5, 10.5)
+        work_dwell_mean = np.clip(rng.normal(cfg.work_dwell_mean_h, cfg.work_dwell_device_sd_h, n), 6.0, 10.0)
 
-        ranks = rng.random((n, 5)).argsort(axis=1).argsort(axis=1)
-        work_mask = np.zeros((n, 5), dtype=bool)
-        work_mask[persona == PERSONA_COMMUTER] = True
-        hyb = persona == PERSONA_HYBRID
-        work_mask[hyb] = ranks[hyb] < cfg.hybrid_office_days
+        day_ranks = rng.random((n, 5)).argsort(axis=1).argsort(axis=1)
+        workday_mask = np.zeros((n, 5), dtype=bool)
+        workday_mask[persona == Persona.COMMUTER] = True
+        hybrid_mask = persona == Persona.HYBRID
+        workday_mask[hybrid_mask] = day_ranks[hybrid_mask] < cfg.hybrid_office_days
 
-        sa, sb = lay.store_xy
-        d_a = np.linalg.norm(home - sa, axis=1)
-        d_b = np.linalg.norm(home - sb, axis=1)
-        d_a = np.where(has_work, np.minimum(d_a, np.linalg.norm(work - sa, axis=1)), d_a)
-        d_b = np.where(has_work, np.minimum(d_b, np.linalg.norm(work - sb, axis=1)), d_b)
+        store_a, store_b = grid.stores
+        dist_a = np.linalg.norm(home_xy - store_a, axis=1)
+        dist_b = np.linalg.norm(home_xy - store_b, axis=1)
+        dist_a = np.where(employed, np.minimum(dist_a, np.linalg.norm(work_xy - store_a, axis=1)), dist_a)
+        dist_b = np.where(employed, np.minimum(dist_b, np.linalg.norm(work_xy - store_b, axis=1)), dist_b)
+
         decay = cfg.store_distance_decay_km
-        p_cust = np.clip(cfg.store_customer_base_prob
-                         + cfg.store_customer_proximity_boost * np.exp(-np.minimum(d_a, d_b) / decay), 0, 0.95)
-        is_cust = rng.random(n) < p_cust
-        sh = cfg.store_segment_shares
-        seg_w = np.column_stack([sh[0] * np.exp(-d_a / decay), sh[1] * np.exp(-d_b / decay),
-                                 sh[2] * np.exp(-(d_a + d_b) / (2 * decay))]) + 1e-12
-        segment = np.where(is_cust, _pick_weighted(rng, seg_w), SEG_NONE)
+        cust_prob = np.clip(
+            cfg.store_customer_base_prob
+            + cfg.store_customer_proximity_boost * np.exp(-np.minimum(dist_a, dist_b) / decay),
+            0.0,
+            0.95,
+        )
+        is_customer = rng.random(n) < cust_prob
+        shares = cfg.store_segment_shares
+        seg_weights = np.column_stack([
+            shares[0] * np.exp(-dist_a / decay),
+            shares[1] * np.exp(-dist_b / decay),
+            shares[2] * np.exp(-(dist_a + dist_b) / (2.0 * decay)),
+        ]) + 1e-12
+        segment = np.where(is_customer, weighted_row_sample(rng, seg_weights), CustomerSegment.NONE)
 
-        pref_a = rng.beta(2.0, 2.0, n)
-        visits = np.clip(rng.lognormal(math.log(cfg.retail_visits_per_week_median),
-                                       cfg.retail_visits_per_week_sigma, n), 0.2, 7.0)
-        keep = np.clip(rng.normal(cfg.device_keep_prob_mean, cfg.device_keep_prob_sd, n),
-                       *cfg.device_keep_prob_bounds)
-        return Devices(ids, home, work, persona, hub_home, hub_work, transit, leave_mu,
-                       work_dwell_mu, work_mask, segment, pref_a, visits, keep)
+        store_a_pref = rng.beta(2.0, 2.0, n)
+        weekly_visits = np.clip(
+            rng.lognormal(math.log(cfg.retail_visits_per_week_median), cfg.retail_visits_per_week_sigma, n),
+            0.2,
+            7.0,
+        )
+        keep_prob = np.clip(
+            rng.normal(cfg.device_keep_prob_mean, cfg.device_keep_prob_sd, n),
+            *cfg.device_keep_prob_bounds,
+        )
 
-    def _choose_retail(self, rng, devs: Devices, dv, anchor_xy):
-        cfg, lay = self.cfg, self.layout
-        n = len(dv)
-        seg = devs.segment[dv]
-        loyal = rng.random(n) < cfg.store_loyalty
-        pick_a = rng.random(n) < devs.pref_a[dv]
-        store_idx = np.where(seg == SEG_A_ONLY, 0, np.where(seg == SEG_B_ONLY, 1, np.where(pick_a, 0, 1)))
-        use_store = (seg != SEG_NONE) & loyal
+        return DevicePopulation(
+            ids=ids,
+            home_xy=home_xy,
+            work_xy=work_xy,
+            persona=persona,
+            home_hub_idx=home_hub,
+            work_hub_idx=work_hub,
+            uses_transit=uses_transit,
+            leave_mean_h=leave_mean,
+            work_dwell_mean_h=work_dwell_mean,
+            workday_mask=workday_mask,
+            segment=segment,
+            store_a_pref=store_a_pref,
+            weekly_visits=weekly_visits,
+            ping_keep_prob=keep_prob,
+        )
 
-        d = np.linalg.norm(anchor_xy[:, None, :] - lay.other_xy[None, :, :], axis=2)
-        oi = _pick_weighted(rng, lay.other_w[None, :] * np.exp(-d / cfg.other_retail_decay_km) + 1e-12)
-        xy_store = lay.store_xy[store_idx] + rng.normal(0, cfg.store_spread_km, (n, 2))
-        xy_other = lay.other_xy[oi] + rng.normal(0, cfg.commercial_spread_km, (n, 2))
-        return _clip_xy(np.where(use_store[:, None], xy_store, xy_other), self.proj, 0.0)
+    def _select_retail_destination(self, rng, pop: DevicePopulation, dev_idx: np.ndarray,
+                                   anchor_xy: np.ndarray) -> np.ndarray:
+        cfg, grid = self.cfg, self.grid
+        total = len(dev_idx)
+        seg = pop.segment[dev_idx]
+        is_loyal = rng.random(total) < cfg.store_loyalty
+        prefers_a = rng.random(total) < pop.store_a_pref[dev_idx]
 
-    def _retail_dwell(self, rng, n, weekend):
+        chosen_store = np.where(
+            seg == CustomerSegment.A_ONLY,
+            0,
+            np.where(seg == CustomerSegment.B_ONLY, 1, np.where(prefers_a, 0, 1)),
+        )
+        visit_target_store = (seg != CustomerSegment.NONE) & is_loyal
+
+        dist_other = np.linalg.norm(anchor_xy[:, None, :] - grid.other_retail[None, :, :], axis=2)
+        other_idx = weighted_row_sample(
+            rng, grid.other_retail_weights[None, :] * np.exp(-dist_other / cfg.other_retail_decay_km) + 1e-12
+        )
+
+        target_xy = grid.stores[chosen_store] + rng.normal(0.0, cfg.store_spread_km, (total, 2))
+        other_xy = grid.other_retail[other_idx] + rng.normal(0.0, cfg.commercial_spread_km, (total, 2))
+        return clamp_coords(np.where(visit_target_store[:, None], target_xy, other_xy), self.projector, 0.0)
+
+    def _sample_retail_dwell_sec(self, rng, count: int, is_weekend: np.ndarray) -> np.ndarray:
         cfg = self.cfg
-        d = rng.lognormal(math.log(cfg.retail_dwell_median_min), cfg.retail_dwell_sigma, n)
-        d = np.where(weekend, d * cfg.weekend_dwell_multiplier, d)
-        return np.clip(d, *cfg.retail_dwell_bounds_min) * 60.0
+        mins = rng.lognormal(math.log(cfg.retail_dwell_median_min), cfg.retail_dwell_sigma, count)
+        mins = np.where(is_weekend, mins * cfg.weekend_dwell_multiplier, mins)
+        return np.clip(mins, *cfg.retail_dwell_bounds_min) * 60.0
 
-    def _simulate(self, rng, devs: Devices) -> pd.DataFrame:
-        cfg, lay, proj = self.cfg, self.layout, self.proj
-        S, H = N_SLOTS, 3600.0
-        n_dev, nd = len(devs.ids), cfg.num_days
-        n = n_dev * nd
-        dv = np.repeat(np.arange(n_dev), nd)
-        di = np.tile(np.arange(nd), n_dev)
-        weekend = self.day_weekend[di]
-        dow = np.minimum(self.day_dow[di], 4)
+    def _compute_schedule(self, rng, X, Y, dwell, min_dep, active, home_xy):
+        cfg = self.cfg
+        n = X.shape[0]
+        sec_per_hour = 3600.0
 
-        works_today = (~weekend) & devs.work_dow_mask[dv, dow]
-        commute = works_today & (rng.random(n) >= cfg.weekday_absence_prob)
-        transit = commute & devs.transit[dv]
+        order = np.argsort(~active, axis=1, kind="stable")
+        x_ord = np.take_along_axis(X, order, 1)
+        y_ord = np.take_along_axis(Y, order, 1)
+        dwell_ord = np.take_along_axis(dwell, order, 1)
+        min_dep_ord = np.take_along_axis(min_dep, order, 1)
 
-        lam = devs.visits_per_week[dv]
-        p1 = np.where(weekend, lam * cfg.weekend_retail_share / 2.0, lam * cfg.weekday_retail_share / 5.0)
-        r1 = rng.random(n) < np.clip(p1, 0.0, 0.95)
-        p2 = np.where(weekend, cfg.second_retail_prob_weekend, cfg.second_retail_prob_weekday)
-        r2 = r1 & (rng.random(n) < p2)
+        active_counts = active.sum(axis=1)
+        is_pad = np.arange(NUM_SLOTS)[None, :] >= active_counts[:, None]
+        x_ord = np.where(is_pad, home_xy[:, 0:1], x_ord)
+        y_ord = np.where(is_pad, home_xy[:, 1:2], y_ord)
+        dwell_ord = np.where(is_pad, 0.0, dwell_ord)
+        min_dep_ord = np.where(is_pad, 0.0, min_dep_ord)
 
-        t_commute = np.clip(rng.normal(devs.leave_mu[dv], cfg.weekday_leave_daily_sd_h), 5.5, 10.5) * H
-        t_errand = rng.uniform(cfg.weekday_errand_window_h[0], cfg.weekday_errand_window_h[1], n) * H
-        t_weekend = np.clip(rng.normal(cfg.weekend_leave_mean_h, cfg.weekend_leave_sd_h, n),
-                            cfg.weekend_leave_bounds_h[0], cfg.weekend_leave_bounds_h[1]) * H
-        t_leave = np.where(commute, t_commute, np.where(weekend, t_weekend, t_errand))
+        leg_dist = np.abs(np.diff(x_ord, axis=1)) + np.abs(np.diff(y_ord, axis=1))
+        prev_slot, next_slot = order[:, :-1], order[:, 1:]
+        is_transit_leg = (
+            ((prev_slot == Slot.HUB_HOME_OUT) & (next_slot == Slot.HUB_WORK_OUT))
+            | ((prev_slot == Slot.HUB_WORK_BACK) & (next_slot == Slot.HUB_HOME_BACK))
+        )
 
-        X = np.zeros((n, S)); Y = np.zeros((n, S))
-        dwell = np.zeros((n, S)); mind = np.zeros((n, S))
-        active = np.zeros((n, S), dtype=bool)
-        home, work = devs.home[dv], devs.work[dv]
-        hub_h, hub_w = lay.hub_xy[devs.hub_home[dv]], lay.hub_xy[devs.hub_work[dv]]
-        anchor = np.where(commute[:, None], work, home)
+        walk_spd = rng.uniform(cfg.walk_speed_kmh[0], cfg.walk_speed_kmh[1], leg_dist.shape)
+        veh_spd = np.clip(
+            rng.lognormal(math.log(cfg.vehicle_speed_median_kmh), cfg.vehicle_speed_sigma, leg_dist.shape),
+            *cfg.vehicle_speed_bounds_kmh,
+        )
+        transit_spd = rng.uniform(cfg.transit_speed_kmh[0], cfg.transit_speed_kmh[1], leg_dist.shape)
+        speed = np.where(is_transit_leg, transit_spd, np.where(leg_dist < cfg.walk_threshold_km, walk_spd, veh_spd))
 
-        def put(slot, xy, act, dw):
-            X[:, slot], Y[:, slot] = xy[:, 0], xy[:, 1]
-            active[:, slot] = act
-            dwell[:, slot] = np.where(act, dw, 0.0)
+        travel_sec = np.zeros((n, NUM_SLOTS))
+        travel_sec[:, 1:] = leg_dist / speed * sec_per_hour
 
-        def jit(sd):
-            return rng.normal(0, sd, (n, 2))
+        arrivals = np.empty((n, NUM_SLOTS))
+        departures = np.empty((n, NUM_SLOTS))
+        arrivals[:, 0] = -1.0
+        departures[:, 0] = np.maximum(arrivals[:, 0] + dwell_ord[:, 0], min_dep_ord[:, 0])
+        for i in range(1, NUM_SLOTS):
+            arrivals[:, i] = departures[:, i - 1] + travel_sec[:, i]
+            departures[:, i] = np.maximum(arrivals[:, i] + dwell_ord[:, i], min_dep_ord[:, i])
 
-        put(S_HOME0, home, True, 0.0)
-        mind[:, S_HOME0] = t_leave
-        put(S_HUB_H_OUT, hub_h + jit(cfg.hub_spread_km), transit, rng.uniform(3, 9, n) * 60)
-        put(S_HUB_W_OUT, hub_w + jit(cfg.hub_spread_km), transit, rng.uniform(1, 4, n) * 60)
-        put(S_WORK, work + jit(0.02), commute,
-            np.clip(rng.normal(devs.work_dwell_mu[dv], cfg.work_dwell_daily_sd_h), 4.0, 10.0) * H)
-        put(S_RETAIL1, self._choose_retail(rng, devs, dv, anchor), r1, self._retail_dwell(rng, n, weekend))
-        put(S_RETAIL2, self._choose_retail(rng, devs, dv, anchor), r2, self._retail_dwell(rng, n, weekend))
-        put(S_HUB_W_BACK, hub_w + jit(cfg.hub_spread_km), transit, rng.uniform(2, 6, n) * 60)
-        put(S_HUB_H_BACK, hub_h + jit(cfg.hub_spread_km), transit, rng.uniform(2, 6, n) * 60)
-        put(S_HOME_END, home, True, np.full(n, BIG))
+        return x_ord, y_ord, arrivals, departures, active_counts
 
-        def schedule(act):
-            order = np.argsort(~act, axis=1, kind="stable")
-            Xc, Yc = np.take_along_axis(X, order, 1), np.take_along_axis(Y, order, 1)
-            dwc, mnc = np.take_along_axis(dwell, order, 1), np.take_along_axis(mind, order, 1)
-            n_act = act.sum(axis=1)
-            pad = np.arange(S)[None, :] >= n_act[:, None]
-            Xc, Yc = np.where(pad, home[:, 0:1], Xc), np.where(pad, home[:, 1:2], Yc)
-            dwc, mnc = np.where(pad, 0.0, dwc), np.where(pad, 0.0, mnc)
+    def _run_simulation(self, rng, pop: DevicePopulation) -> pd.DataFrame:
+        cfg, grid, proj = self.cfg, self.grid, self.projector
+        sec_per_hour = 3600.0
+        n_devices = len(pop.ids)
+        n_days = cfg.num_days
+        n_rows = n_devices * n_days
 
-            dist = np.abs(np.diff(Xc, axis=1)) + np.abs(np.diff(Yc, axis=1))
-            prev, cur = order[:, :-1], order[:, 1:]
-            is_tr = (((prev == S_HUB_H_OUT) & (cur == S_HUB_W_OUT))
-                     | ((prev == S_HUB_W_BACK) & (cur == S_HUB_H_BACK)))
-            sp_walk = rng.uniform(cfg.walk_speed_kmh[0], cfg.walk_speed_kmh[1], dist.shape)
-            sp_veh = np.clip(rng.lognormal(math.log(cfg.vehicle_speed_median_kmh), cfg.vehicle_speed_sigma,
-                                           dist.shape), *cfg.vehicle_speed_bounds_kmh)
-            sp_tr = rng.uniform(cfg.transit_speed_kmh[0], cfg.transit_speed_kmh[1], dist.shape)
-            speed = np.where(is_tr, sp_tr, np.where(dist < cfg.walk_threshold_km, sp_walk, sp_veh))
-            travel = np.zeros((n, S))
-            travel[:, 1:] = dist / speed * H
+        dev_idx = np.repeat(np.arange(n_devices), n_days)
+        day_idx = np.tile(np.arange(n_days), n_devices)
+        weekend = self.is_weekend[day_idx]
+        dow_clamped = np.minimum(self.day_of_week[day_idx], 4)
 
-            arr = np.empty((n, S)); dep = np.empty((n, S))
-            arr[:, 0] = -1.0
-            dep[:, 0] = np.maximum(arr[:, 0] + dwc[:, 0], mnc[:, 0])
-            for i in range(1, S):
-                arr[:, i] = dep[:, i - 1] + travel[:, i]
-                dep[:, i] = np.maximum(arr[:, i] + dwc[:, i], mnc[:, i])
-            return Xc, Yc, arr, dep, n_act
+        works_today = (~weekend) & pop.workday_mask[dev_idx, dow_clamped]
+        commutes = works_today & (rng.random(n_rows) >= cfg.weekday_absence_prob)
+        uses_transit = commutes & pop.uses_transit[dev_idx]
 
-        Xc, Yc, arr, dep, n_act = schedule(active)
-        late = arr[np.arange(n), n_act - 1] > cfg.itinerary_end_by_hour * H
-        if late.any():
-            active[late, S_RETAIL1] = False
-            active[late, S_RETAIL2] = False
-            Xc, Yc, arr, dep, n_act = schedule(active)
-        knots = np.stack([arr, dep], axis=2).reshape(n, 2 * S)
-        hflag = rng.random((n, S)) < 0.5
+        visit_rate = pop.weekly_visits[dev_idx]
+        prob_r1 = np.where(
+            weekend,
+            visit_rate * cfg.weekend_retail_share / 2.0,
+            visit_rate * cfg.weekday_retail_share / 5.0,
+        )
+        does_r1 = rng.random(n_rows) < np.clip(prob_r1, 0.0, 0.95)
+        prob_r2 = np.where(weekend, cfg.second_retail_prob_weekend, cfg.second_retail_prob_weekday)
+        does_r2 = does_r1 & (rng.random(n_rows) < prob_r2)
 
-        T = float(cfg.ping_interval_seconds)
-        w0, w1 = cfg.active_start_hour * H, cfg.active_end_hour * H
-        K = int((w1 - w0) // T) + 1
-        t = (w0 + rng.uniform(0, T, (n, 1)) + np.arange(K)[None, :] * T
-             + rng.uniform(-cfg.ping_jitter_fraction * T, cfg.ping_jitter_fraction * T, (n, K)))
-        in_window = (t >= w0) & (t < w1)
-        idx = (knots[:, None, :] <= t[:, :, None]).sum(axis=2)
-        moving = ((idx - 1) & 1) == 1
-        hour = np.clip((t // H).astype(np.int64), 0, 23)
-        p_emit = (devs.keep_prob[dv][:, None] * self.profile[hour]
-                  * np.where(moving, cfg.moving_ping_boost, 1.0))
-        keep = in_window & (rng.random((n, K)) < np.minimum(p_emit, cfg.max_ping_keep_prob))
+        leave_commute = np.clip(rng.normal(pop.leave_mean_h[dev_idx], cfg.weekday_leave_daily_sd_h), 5.5, 10.5) * sec_per_hour
+        leave_errand = rng.uniform(cfg.weekday_errand_window_h[0], cfg.weekday_errand_window_h[1], n_rows) * sec_per_hour
+        leave_weekend = np.clip(
+            rng.normal(cfg.weekend_leave_mean_h, cfg.weekend_leave_sd_h, n_rows),
+            cfg.weekend_leave_bounds_h[0],
+            cfg.weekend_leave_bounds_h[1],
+        ) * sec_per_hour
+        first_departure = np.where(commutes, leave_commute, np.where(weekend, leave_weekend, leave_errand))
 
-        rows, cols = np.nonzero(keep)
-        tk = t[rows, cols]
-        k = idx[rows, cols] - 1
-        j = k >> 1
+        X = np.zeros((n_rows, NUM_SLOTS))
+        Y = np.zeros((n_rows, NUM_SLOTS))
+        dwell = np.zeros((n_rows, NUM_SLOTS))
+        min_dep = np.zeros((n_rows, NUM_SLOTS))
+        active = np.zeros((n_rows, NUM_SLOTS), dtype=bool)
+
+        home_xy = pop.home_xy[dev_idx]
+        work_xy = pop.work_xy[dev_idx]
+        hub_home_xy = grid.hubs[pop.home_hub_idx[dev_idx]]
+        hub_work_xy = grid.hubs[pop.work_hub_idx[dev_idx]]
+        retail_anchor = np.where(commutes[:, None], work_xy, home_xy)
+
+        def assign_slot(slot: Slot, coords: np.ndarray, is_active: np.ndarray | bool, dwell_sec):
+            X[:, slot] = coords[:, 0]
+            Y[:, slot] = coords[:, 1]
+            active[:, slot] = is_active
+            dwell[:, slot] = np.where(is_active, dwell_sec, 0.0)
+
+        def jitter(sd: float) -> np.ndarray:
+            return rng.normal(0.0, sd, (n_rows, 2))
+
+        assign_slot(Slot.HOME_START, home_xy, True, 0.0)
+        min_dep[:, Slot.HOME_START] = first_departure
+        assign_slot(Slot.HUB_HOME_OUT, hub_home_xy + jitter(cfg.hub_spread_km), uses_transit, rng.uniform(3, 9, n_rows) * 60)
+        assign_slot(Slot.HUB_WORK_OUT, hub_work_xy + jitter(cfg.hub_spread_km), uses_transit, rng.uniform(1, 4, n_rows) * 60)
+        assign_slot(
+            Slot.WORK,
+            work_xy + jitter(0.02),
+            commutes,
+            np.clip(rng.normal(pop.work_dwell_mean_h[dev_idx], cfg.work_dwell_daily_sd_h), 4.0, 10.0) * sec_per_hour,
+        )
+        assign_slot(
+            Slot.RETAIL_1,
+            self._select_retail_destination(rng, pop, dev_idx, retail_anchor),
+            does_r1,
+            self._sample_retail_dwell_sec(rng, n_rows, weekend),
+        )
+        assign_slot(
+            Slot.RETAIL_2,
+            self._select_retail_destination(rng, pop, dev_idx, retail_anchor),
+            does_r2,
+            self._sample_retail_dwell_sec(rng, n_rows, weekend),
+        )
+        assign_slot(Slot.HUB_WORK_BACK, hub_work_xy + jitter(cfg.hub_spread_km), uses_transit, rng.uniform(2, 6, n_rows) * 60)
+        assign_slot(Slot.HUB_HOME_BACK, hub_home_xy + jitter(cfg.hub_spread_km), uses_transit, rng.uniform(2, 6, n_rows) * 60)
+        assign_slot(Slot.HOME_END, home_xy, True, np.full(n_rows, INF_DWELL))
+
+        x_ord, y_ord, arrivals, departures, active_counts = self._compute_schedule(
+            rng, X, Y, dwell, min_dep, active, home_xy
+        )
+        too_late = arrivals[np.arange(n_rows), active_counts - 1] > cfg.itinerary_end_by_hour * sec_per_hour
+        if too_late.any():
+            active[too_late, Slot.RETAIL_1] = False
+            active[too_late, Slot.RETAIL_2] = False
+            x_ord, y_ord, arrivals, departures, active_counts = self._compute_schedule(
+                rng, X, Y, dwell, min_dep, active, home_xy
+            )
+
+        knots = np.stack([arrivals, departures], axis=2).reshape(n_rows, 2 * NUM_SLOTS)
+        horiz_first = rng.random((n_rows, NUM_SLOTS)) < 0.5
+
+        interval = float(cfg.ping_interval_seconds)
+        win_start = cfg.active_start_hour * sec_per_hour
+        win_end = cfg.active_end_hour * sec_per_hour
+        n_pings = int((win_end - win_start) // interval) + 1
+
+        ping_times = (
+            win_start
+            + rng.uniform(0.0, interval, (n_rows, 1))
+            + np.arange(n_pings)[None, :] * interval
+            + rng.uniform(-cfg.ping_jitter_fraction * interval, cfg.ping_jitter_fraction * interval, (n_rows, n_pings))
+        )
+        in_bounds = (ping_times >= win_start) & (ping_times < win_end)
+        knot_idx = (knots[:, None, :] <= ping_times[:, :, None]).sum(axis=2)
+        is_moving = ((knot_idx - 1) & 1) == 1
+        hour_bin = np.clip((ping_times // sec_per_hour).astype(np.int64), 0, 23)
+
+        emit_prob = (
+            pop.ping_keep_prob[dev_idx][:, None]
+            * self.hourly_profile[hour_bin]
+            * np.where(is_moving, cfg.moving_ping_boost, 1.0)
+        )
+        keep_mask = in_bounds & (rng.random((n_rows, n_pings)) < np.minimum(emit_prob, cfg.max_ping_keep_prob))
+
+        rows, cols = np.nonzero(keep_mask)
+        t_kept = ping_times[rows, cols]
+        k = knot_idx[rows, cols] - 1
+        leg = k >> 1
         travelling = (k & 1) == 1
-        jn = np.minimum(j + 1, S - 1)
-        x0, y0, x1, y1 = Xc[rows, j], Yc[rows, j], Xc[rows, jn], Yc[rows, jn]
-        dep_j, arr_n = dep[rows, j], arr[rows, jn]
-        s = np.where(travelling, np.clip((tk - dep_j) / np.maximum(arr_n - dep_j, 1e-6), 0.0, 1.0), 0.0)
-        ddx, ddy = x1 - x0, y1 - y0
-        ax, ay = np.abs(ddx), np.abs(ddy)
-        along = s * (ax + ay)
-        hf = hflag[rows, j]
-        mx = np.where(hf, np.minimum(along, ax), np.maximum(along - ay, 0.0))
-        my = np.where(hf, np.maximum(along - ax, 0.0), np.minimum(along, ay))
-        x = x0 + np.sign(ddx) * mx
-        y = y0 + np.sign(ddy) * my
+        next_leg = np.minimum(leg + 1, NUM_SLOTS - 1)
 
-        m = len(tk)
-        sigma = np.where(rng.random(m) < cfg.gps_outlier_prob,
-                         cfg.gps_outlier_sigma_m, cfg.gps_noise_sigma_m) / 1000.0
-        x = np.clip(x + rng.standard_normal(m) * sigma, 0.0, proj.width)
-        y = np.clip(y + rng.standard_normal(m) * sigma, 0.0, proj.height)
-        lat, lon = proj.to_deg(x, y)
-        dec = cfg.coordinate_decimals
-        lat = np.clip(np.round(lat, dec), cfg.lat_min, cfg.lat_max)
-        lon = np.clip(np.round(lon, dec), cfg.lon_min, cfg.lon_max)
-        ts = self.day_str[di[rows]] + self.tod_str[np.floor(tk).astype(np.int64)]
+        x0, y0 = x_ord[rows, leg], y_ord[rows, leg]
+        x1, y1 = x_ord[rows, next_leg], y_ord[rows, next_leg]
+        t_dep, t_arr = departures[rows, leg], arrivals[rows, next_leg]
+
+        frac = np.where(travelling, np.clip((t_kept - t_dep) / np.maximum(t_arr - t_dep, 1e-6), 0.0, 1.0), 0.0)
+        dx, dy = x1 - x0, y1 - y0
+        abs_x, abs_y = np.abs(dx), np.abs(dy)
+        dist_along = frac * (abs_x + abs_y)
+        hf = horiz_first[rows, leg]
+
+        move_x = np.where(hf, np.minimum(dist_along, abs_x), np.maximum(dist_along - abs_y, 0.0))
+        move_y = np.where(hf, np.maximum(dist_along - abs_x, 0.0), np.minimum(dist_along, abs_y))
+        px = x0 + np.sign(dx) * move_x
+        py = y0 + np.sign(dy) * move_y
+
+        n_kept = len(t_kept)
+        noise_km = np.where(
+            rng.random(n_kept) < cfg.gps_outlier_prob,
+            cfg.gps_outlier_sigma_m,
+            cfg.gps_noise_sigma_m,
+        ) / 1000.0
+        px = np.clip(px + rng.standard_normal(n_kept) * noise_km, 0.0, proj.width_km)
+        py = np.clip(py + rng.standard_normal(n_kept) * noise_km, 0.0, proj.height_km)
+
+        lat, lon = proj.xy_to_latlon(px, py)
+        decimals = cfg.coordinate_decimals
+        lat = np.clip(np.round(lat, decimals), cfg.lat_min, cfg.lat_max)
+        lon = np.clip(np.round(lon, decimals), cfg.lon_min, cfg.lon_max)
+        timestamps = self.date_labels[day_idx[rows]] + self.time_labels[np.floor(t_kept).astype(np.int64)]
 
         return pd.DataFrame({
-            "DeviceID": devs.ids[dv[rows]],
+            "DeviceID": pop.ids[dev_idx[rows]],
             "Latitude": lat,
             "Longitude": lon,
-            "Timestamp": ts,
+            "Timestamp": timestamps,
         })
 
 
-def _portable(conf: dict) -> dict:
-    p = Path(conf["output_path"])
+def _make_portable_path(conf: dict) -> dict:
+    path_obj = Path(conf["output_path"])
     try:
-        conf["output_path"] = str(p.resolve().relative_to(Path(__file__).resolve().parent))
+        conf["output_path"] = str(path_obj.resolve().relative_to(Path(__file__).resolve().parent))
     except ValueError:
-        conf["output_path"] = str(p)
+        conf["output_path"] = str(path_obj)
     return conf
 
 
-def generate(cfg: Config, quiet: bool = False) -> dict:
+def run_generation(cfg: Config, quiet: bool = False) -> dict:
     cfg.validate()
     log = (lambda *a, **k: None) if quiet else (lambda *a, **k: print(*a, **k, flush=True))
-    t_start = time.time()
+    start_time = time.time()
 
     if cfg.geography_is_placeholder:
         log("!" * 78)
         log("WARNING: city bounds and Store A/B coordinates are ILLUSTRATIVE PLACEHOLDERS.")
         log("         Edit config.py and set geography_is_placeholder = False for real use.")
         log("!" * 78)
+
     if cfg.num_devices is None and not (SUPPORTED_RECORD_RANGE[0] <= cfg.target_records <= SUPPORTED_RECORD_RANGE[1]):
-        log(f"NOTE: target_records={cfg.target_records:,} is outside the supported range "
-            f"{SUPPORTED_RECORD_RANGE[0]:,}-{SUPPORTED_RECORD_RANGE[1]:,}; generating anyway.")
+        log(
+            f"NOTE: target_records={cfg.target_records:,} is outside the supported range "
+            f"{SUPPORTED_RECORD_RANGE[0]:,}-{SUPPORTED_RECORD_RANGE[1]:,}; generating anyway."
+        )
 
-    proj = Projection(cfg)
-    layout = build_layout(cfg, proj, np.random.default_rng(np.random.SeedSequence([cfg.seed, 0])))
-    sim = MobilitySimulator(cfg, proj, layout)
+    projector = GeoProjector(cfg)
+    grid = construct_urban_grid(cfg, projector, np.random.default_rng(np.random.SeedSequence([cfg.seed, 0])))
+    engine = TrajectoryEngine(cfg, projector, grid)
 
-    out = Path(cfg.output_path)
-    if out.suffix.lower() != ".parquet":
-        out = out.with_suffix(".parquet")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(out.name + ".part")
+    out_path = Path(cfg.output_path)
+    if out_path.suffix.lower() != ".parquet":
+        out_path = out_path.with_suffix(".parquet")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = out_path.with_name(out_path.name + ".part")
 
-    per_chunk = max(1, cfg.chunk_device_days // cfg.num_days)
-    target = None if cfg.num_devices is not None else cfg.target_records
+    chunk_devices = max(1, cfg.chunk_device_days // cfg.num_days)
+    record_goal = None if cfg.num_devices is not None else cfg.target_records
 
-    total = devices_written = devices_generated = rows_generated = chunk_idx = 0
-    log(f"Generating {'%d devices' % cfg.num_devices if target is None else '%s records' % format(target, ',')} "
-        f"over {cfg.num_days} days (seed={cfg.seed}) -> {out}")
+    total_written = devices_written = devices_created = rows_created = chunk_num = 0
+    goal_label = f"{cfg.num_devices} devices" if record_goal is None else f"{record_goal:,} records"
+    log(f"Generating {goal_label} over {cfg.num_days} days (seed={cfg.seed}) -> {out_path}")
 
-    with pq.ParquetWriter(tmp, PARQUET_SCHEMA, compression="snappy") as writer:
+    with pq.ParquetWriter(part_path, OUTPUT_SCHEMA, compression="snappy") as writer:
         while True:
-            if target is None:
-                if devices_generated >= cfg.num_devices:
+            if record_goal is None:
+                if devices_created >= cfg.num_devices:
                     break
-                n_dev = min(per_chunk, cfg.num_devices - devices_generated)
+                batch_devices = min(chunk_devices, cfg.num_devices - devices_created)
             else:
-                remaining = target - total
+                remaining = record_goal - total_written
                 if remaining <= 0:
                     break
-                n_dev = per_chunk
-                if rows_generated:
-                    avg = rows_generated / devices_generated
-                    n_dev = int(min(per_chunk, max(1, math.ceil(remaining / avg * 1.03) + 1)))
+                batch_devices = chunk_devices
+                if rows_created:
+                    rows_per_device = rows_created / devices_created
+                    batch_devices = int(min(chunk_devices, max(1, math.ceil(remaining / rows_per_device * 1.03) + 1)))
 
-            df = sim.generate_chunk(chunk_idx, devices_generated, n_dev)
-            devices_generated += n_dev
-            rows_generated += len(df)
-            if target is not None and total + len(df) > target:
-                df = df.iloc[: target - total]
-            if len(df):
-                devices_written += df["DeviceID"].nunique()
-                table = pa.Table.from_pandas(df, schema=PARQUET_SCHEMA, preserve_index=False)
-                writer.write_table(table)
-            total += len(df)
-            chunk_idx += 1
-            goal = target if target is not None else None
-            log(f"  chunk {chunk_idx:>4}: devices={devices_written:>8,}  records={total:>12,}"
-                + (f"  ({100 * total / goal:5.1f}%)" if goal else ""))
+            chunk_df = engine.simulate_chunk(chunk_num, devices_created, batch_devices)
+            devices_created += batch_devices
+            rows_created += len(chunk_df)
 
-    os.replace(tmp, out)
+            if record_goal is not None and total_written + len(chunk_df) > record_goal:
+                chunk_df = chunk_df.iloc[: record_goal - total_written]
 
-    elapsed = time.time() - t_start
-    conf_dict = asdict(cfg)
-    conf_dict["output_path"] = str(out)
+            if len(chunk_df):
+                devices_written += chunk_df["DeviceID"].nunique()
+                arrow_table = pa.Table.from_pandas(chunk_df, schema=OUTPUT_SCHEMA, preserve_index=False)
+                writer.write_table(arrow_table)
+
+            total_written += len(chunk_df)
+            chunk_num += 1
+            pct_str = f"  ({100 * total_written / record_goal:5.1f}%)" if record_goal else ""
+            log(f"  chunk {chunk_num:>4}: devices={devices_written:>8,}  records={total_written:>12,}{pct_str}")
+
+    os.replace(part_path, out_path)
+
+    elapsed = time.time() - start_time
+    conf_payload = asdict(cfg)
+    conf_payload["output_path"] = str(out_path)
     manifest = {
         "generator_version": GENERATOR_VERSION,
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "format": "parquet",
-        "records_written": total,
+        "records_written": total_written,
         "devices_written": devices_written,
-        "chunks": chunk_idx,
+        "chunks": chunk_num,
         "elapsed_seconds": round(elapsed, 2),
-        "config": _portable(conf_dict),
+        "config": _make_portable_path(conf_payload),
     }
-    man_path = out.with_name(out.stem + ".manifest.json")
-    man_path.write_text(json.dumps(manifest, indent=2, default=str))
-    log(f"Done: {total:,} records, {devices_written:,} devices in {elapsed:.1f}s")
-    log(f"  data     : {out}\n  manifest : {man_path}")
+    manifest_path = out_path.with_name(out_path.stem + ".manifest.json")
+    manifest_path.write_text(json.dumps(manifest, indent=2, default=str))
+
+    log(f"Done: {total_written:,} records, {devices_written:,} devices in {elapsed:.1f}s")
+    log(f"  data     : {out_path}\n  manifest : {manifest_path}")
     return manifest
 
 
-def parse_args(argv=None):
-    p = argparse.ArgumentParser(description="Generate synthetic GPS mobility data for GeoPulse.")
-    p.add_argument("--records", type=int, help="target number of records (default: config.py)")
-    p.add_argument("--devices", type=int, help="fix the device count instead of the record count")
-    p.add_argument("--days", type=int, help="number of simulated days")
-    p.add_argument("--start-date", type=date.fromisoformat, help="first day, YYYY-MM-DD")
-    p.add_argument("--seed", type=int, help="random seed")
-    p.add_argument("--ping-interval-min", type=float, help="nominal ping interval in minutes")
-    p.add_argument("--output", type=Path, help="output Parquet path")
-    p.add_argument("--quiet", action="store_true", help="suppress progress output")
-    return p.parse_args(argv)
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Generate synthetic GPS mobility data for GeoPulse.")
+    parser.add_argument("--records", type=int, help="target number of records (default: config.py)")
+    parser.add_argument("--devices", type=int, help="fix the device count instead of the record count")
+    parser.add_argument("--days", type=int, help="number of simulated days")
+    parser.add_argument("--start-date", type=date.fromisoformat, help="first day, YYYY-MM-DD")
+    parser.add_argument("--seed", type=int, help="random seed")
+    parser.add_argument("--ping-interval-min", type=float, help="nominal ping interval in minutes")
+    parser.add_argument("--output", type=Path, help="output Parquet path")
+    parser.add_argument("--quiet", action="store_true", help="suppress progress output")
+    return parser
 
 
 def main(argv=None) -> int:
-    a = parse_args(argv)
-    over = {}
-    if a.records is not None: over["target_records"] = a.records
-    if a.devices is not None: over["num_devices"] = a.devices
-    if a.days is not None: over["num_days"] = a.days
-    if a.start_date is not None: over["start_date"] = a.start_date
-    if a.seed is not None: over["seed"] = a.seed
-    if a.ping_interval_min is not None: over["ping_interval_seconds"] = int(round(a.ping_interval_min * 60))
-    if a.output is not None: over["output_path"] = a.output
-    cfg = replace(Config(), **over)
+    args = build_arg_parser().parse_args(argv)
+    overrides = {}
+    if args.records is not None:
+        overrides["target_records"] = args.records
+    if args.devices is not None:
+        overrides["num_devices"] = args.devices
+    if args.days is not None:
+        overrides["num_days"] = args.days
+    if args.start_date is not None:
+        overrides["start_date"] = args.start_date
+    if args.seed is not None:
+        overrides["seed"] = args.seed
+    if args.ping_interval_min is not None:
+        overrides["ping_interval_seconds"] = int(round(args.ping_interval_min * 60))
+    if args.output is not None:
+        overrides["output_path"] = args.output
+
+    cfg = replace(Config(), **overrides)
     try:
-        generate(cfg, quiet=a.quiet)
+        run_generation(cfg, quiet=args.quiet)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
