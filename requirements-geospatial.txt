@@ -1,2 +1,5 @@
 pyspark==4.1.1
 apache-sedona==1.9.1
+
+pandas==2.3.3
+shapely==2.1.2
