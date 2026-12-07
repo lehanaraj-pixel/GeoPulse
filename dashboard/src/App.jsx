@@ -195,49 +195,63 @@ function App() {
           selectedLayer={layer}
         />
 
-        
 <div className="map-legend">
-  {selectedLayer === 'Opportunity zones' ? (
+  {layer === 'Opportunity zones' ? (
     <>
       <span>
-        <i
-          className="legend-lime"
-          style={{ background: '#e6a23c' }}
-        />{' '}
-        Top opportunity cells
+        <i style={{ background: '#e6a23c' }} />
+        Top 15 candidate cells
       </span>
       <span>
-        <i className="legend-lime" /> Store A
+        <i style={{ background: '#087f5b' }} />
+        Store A
       </span>
       <span>
-        <i
-          className="legend-lime"
-          style={{ background: '#d58a2a' }}
-        />{' '}
+        <i style={{ background: '#d58a2a' }} />
         Store B
+      </span>
+    </>
+  ) : layer === 'Store catchments' ? (
+    <>
+      <span>
+        <i style={{ background: '#36b99a' }} />
+        Store A 500 m radius
+      </span>
+      <span>
+        <i style={{ background: '#f0b44e' }} />
+        Store B 500 m radius
       </span>
     </>
   ) : (
     <>
       <span>
-        <i className="legend-violet" /> GPS density
+        <i className="legend-violet" />
+        GPS density
+      </span>
+      {layer === 'Visitor overlap' && (
+        <>
+          <span>
+            <i style={{ background: '#36b99a' }} />
+            Store A catchment
+          </span>
+          <span>
+            <i style={{ background: '#f0b44e' }} />
+            Store B catchment
+          </span>
+        </>
+      )}
+      <span>
+        <i style={{ background: '#087f5b' }} />
+        Store A
       </span>
       <span>
-        <i className="legend-lime" /> Store A
-      </span>
-      <span>
-        <i
-          className="legend-lime"
-          style={{ background: '#d58a2a' }}
-        />{' '}
+        <i style={{ background: '#d58a2a' }} />
         Store B
       </span>
     </>
   )}
 </div>
 
-
-        
 <div className="map-layer-control">
   <small>MAP LAYER</small>
   <select
@@ -251,10 +265,15 @@ function App() {
   </select>
 </div>
 
-
-        <div className="map-disclaimer">
-          Aggregated simulated GPS ping density | 250 m grid
-        </div>
+<div className="map-disclaimer">
+  {layer === 'Footfall density'
+    ? 'Simulated GPS ping density | 250 m grid'
+    : layer === 'Store catchments'
+      ? 'Configured 500 m radius around each existing store'
+      : layer === 'Visitor overlap'
+        ? 'Shared mobility presence | Catchment overlap'
+        : 'Top 15 candidate cells | 70:30 weighted opportunity score'}
+</div>     
       </div>
     </div>
   )
