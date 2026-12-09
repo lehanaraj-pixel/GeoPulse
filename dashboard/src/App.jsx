@@ -4,6 +4,8 @@ import './App.css'
 import GeoPulseMap from './GeoPulseMap'
 import { rankOpportunityLocations } from './opportunityScoring'
 
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
+
 const numberFormat = new Intl.NumberFormat('en-IN')
 
 const formatNumber = (value) =>
@@ -55,7 +57,7 @@ function App() {
   const [selectedLayer, setSelectedLayer] = useState('Footfall density')
 
   useEffect(() => {
-    fetch('/data/summary.json')
+    fetch(`${API_BASE_URL}/api/summary`)
       .then((response) => {
         if (!response.ok) {
           throw new Error('Could not load GPS summary data.')
