@@ -23,39 +23,46 @@ DEVICE_ID_PATTERN = re.compile(r"^DEV_[0-9A-F]{16}$")
 
 def read_gps_batches(file_path, batch_size=100_000):
     """
-    Read GPS data in batches instead of loading the
-    entire CSV into memory.
+    Read GPS records incrementally and preserve malformed
+    coordinate values for validation instead of failing
+    during CSV parsing.
     """
 
     file_path = Path(file_path)
 
     if not file_path.exists():
-        raise FileNotFoundError(f"CSV file not found: {file_path}")
+        raise FileNotFoundError(
+            f"CSV file not found: {file_path}"
+        )
 
     if not isinstance(batch_size, int) or isinstance(batch_size, bool):
         raise TypeError("Batch size must be an integer")
 
     if batch_size <= 0:
-        raise ValueError("Batch size must be greater than zero")
+        raise ValueError(
+            "Batch size must be greater than zero"
+        )
 
     try:
-        for batch in pd.read_csv(
+        reader = pd.read_csv(
             file_path,
             chunksize=batch_size,
             dtype={
                 "DeviceID": "string",
-                "Latitude": "float64",
-                "Longitude": "float64",
+                "Latitude": "string",
+                "Longitude": "string",
                 "Timestamp": "string"
-            }
-        ):
+            },
+            keep_default_na=True
+        )
+
+        for batch in reader:
             yield batch
 
     except EmptyDataError as error:
         raise ValueError(
             f"GPS CSV file is empty: {file_path}"
         ) from error
-
 
 def validate_gps_batch(batch):
     """
@@ -83,18 +90,39 @@ def validate_gps_batch(batch):
         raise ValueError("Invalid DeviceID format")
 
     # 4. Validate numeric coordinates
-    latitude = pd.to_numeric(batch["Latitude"], errors="coerce")
-    longitude = pd.to_numeric(batch["Longitude"], errors="coerce")
+    latitude = pd.to_numeric(
+        batch["Latitude"], errors="coerce"
+    )
+    longitude = pd.to_numeric(
+        batch["Longitude"], errors="coerce"
+    )
 
-    if latitude.isnull().any() or longitude.isnull().any():
-        raise ValueError("Coordinates must be numeric")
+    invalid_latitude = latitude.isna()
+    invalid_longitude = longitude.isna()
+
+    if invalid_latitude.any():
+        raise ValueError(
+            f"Found {invalid_latitude.sum()} non-numeric latitude values"
+        )
+
+    if invalid_longitude.any():
+        raise ValueError(
+            f"Found {invalid_longitude.sum()} non-numeric longitude values"
+        )
 
     # 5. Validate coordinate ranges
-    if not latitude.between(-90, 90).all():
-        raise ValueError("Invalid latitude values")
+    invalid_latitude_range = ~latitude.between(-90, 90)
+    invalid_longitude_range = ~longitude.between(-180, 180)
 
-    if not longitude.between(-180, 180).all():
-        raise ValueError("Invalid longitude values")
+    if invalid_latitude_range.any():
+        raise ValueError(
+            f"Invalid latitude: {invalid_latitude_range.sum()} out-of-range values"
+        )
+
+    if invalid_longitude_range.any():
+        raise ValueError(
+            f"Invalid longitude: {invalid_longitude_range.sum()} out-of-range values"
+        )
 
     # 6. Validate timestamp parsing
     timestamps = batch["Timestamp"].astype("string")
@@ -129,6 +157,14 @@ def prepare_gps_batch(batch):
     prepared = batch.rename(
         columns=SNOWFLAKE_COLUMN_MAPPING
     ).copy()
+
+    prepared["LATITUDE"] = pd.to_numeric(
+        prepared["LATITUDE"]
+    )
+
+    prepared["LONGITUDE"] = pd.to_numeric(
+        prepared["LONGITUDE"]
+    )
 
     return prepared
 def generate_ingestion_diagnostics(
