@@ -1,6 +1,8 @@
+
 import re
 import json
 from pathlib import Path
+
 import pandas as pd
 from pandas.errors import EmptyDataError
 
@@ -20,6 +22,7 @@ SNOWFLAKE_COLUMN_MAPPING = {
 }
 
 DEVICE_ID_PATTERN = re.compile(r"^DEV_[0-9A-F]{16}$")
+
 
 def read_gps_batches(file_path, batch_size=100_000):
     """
@@ -63,6 +66,7 @@ def read_gps_batches(file_path, batch_size=100_000):
         raise ValueError(
             f"GPS CSV file is empty: {file_path}"
         ) from error
+
 
 def validate_gps_batch(batch):
     """
@@ -146,7 +150,10 @@ def validate_gps_batch(batch):
         raise ValueError(
             "Timestamps must include a timezone offset"
         )
+
     return True
+
+
 def prepare_gps_batch(batch):
     """
     Validate and prepare a batch for Snowflake.
@@ -166,20 +173,30 @@ def prepare_gps_batch(batch):
         prepared["LONGITUDE"]
     )
 
+
     return prepared
+
+
 def generate_ingestion_diagnostics(
     file_path,
     batch_size=100_000,
     output_path=None
 ):
-    """Generate a JSON diagnostics report for GPS data ingestion."""
+    """
+    Generate a detailed JSON diagnostics report
+    for GPS data ingestion and quality monitoring.
+    """
 
     total_records = 0
     total_batches = 0
     valid_batches = 0
     invalid_batches = 0
 
+    valid_records = 0
+    invalid_records = 0
+
     failure_reasons = {}
+    record_failure_counts = {}
     unique_devices = set()
 
     min_latitude = float("inf")
@@ -190,36 +207,54 @@ def generate_ingestion_diagnostics(
     earliest_timestamp = None
     latest_timestamp = None
 
+    # Process each batch independently
     for batch in read_gps_batches(file_path, batch_size):
+
         total_batches += 1
         total_records += len(batch)
 
         try:
             validate_gps_batch(batch)
+
         except ValueError as error:
             invalid_batches += 1
+            invalid_records += len(batch)
+
             reason = str(error)
+
             failure_reasons[reason] = (
                 failure_reasons.get(reason, 0) + 1
             )
+
+            record_failure_counts[reason] = (
+                record_failure_counts.get(reason, 0)
+                + len(batch)
+            )
+
             continue
 
         valid_batches += 1
+        valid_records += len(batch)
 
+        # Track unique devices
         unique_devices.update(
             batch["DeviceID"].astype(str).unique()
         )
 
+        # Calculate geographic boundaries
         latitude = pd.to_numeric(batch["Latitude"])
         longitude = pd.to_numeric(batch["Longitude"])
 
         min_latitude = min(min_latitude, latitude.min())
         max_latitude = max(max_latitude, latitude.max())
+
         min_longitude = min(min_longitude, longitude.min())
         max_longitude = max(max_longitude, longitude.max())
 
+        # Calculate timestamp coverage
         timestamps = pd.to_datetime(
-            batch["Timestamp"], utc=True
+            batch["Timestamp"],
+            utc=True
         )
 
         batch_start = timestamps.min()
@@ -231,27 +266,57 @@ def generate_ingestion_diagnostics(
         if latest_timestamp is None or batch_end > latest_timestamp:
             latest_timestamp = batch_end
 
+    # Calculate overall data quality
     has_valid_data = valid_batches > 0
 
+    data_quality_percentage = (
+        round((valid_records / total_records) * 100, 2)
+        if total_records > 0 else 0
+    )
+
+    if total_records == 0:
+        quality_status = "NO_DATA"
+    elif data_quality_percentage == 100:
+        quality_status = "EXCELLENT"
+    elif data_quality_percentage >= 80:
+        quality_status = "NEEDS_REVIEW"
+    else:
+        quality_status = "POOR"
+
+    # Construct diagnostics report
     diagnostics = {
         "source_file": str(file_path),
         "batch_size": batch_size,
+
         "total_records_processed": total_records,
         "total_batches_processed": total_batches,
+
         "valid_batches": valid_batches,
         "invalid_batches": invalid_batches,
+
+        "valid_records": valid_records,
+        "invalid_records": invalid_records,
+
+        "data_quality_percentage": data_quality_percentage,
+        "quality_status": quality_status,
+
         "unique_devices": len(unique_devices),
+
         "geographic_bounds": {
             "min_latitude": min_latitude if has_valid_data else None,
             "max_latitude": max_latitude if has_valid_data else None,
             "min_longitude": min_longitude if has_valid_data else None,
             "max_longitude": max_longitude if has_valid_data else None
         },
+
         "timestamp_coverage": {
             "start": str(earliest_timestamp) if has_valid_data else None,
             "end": str(latest_timestamp) if has_valid_data else None
         },
+
         "validation_failures": failure_reasons,
+        "record_failure_counts": record_failure_counts,
+
         "status": (
             "NO_DATA" if total_records == 0
             else "SUCCESS" if invalid_batches == 0
@@ -259,11 +324,25 @@ def generate_ingestion_diagnostics(
         )
     }
 
+    # Save diagnostics report when an output path is provided
     if output_path is not None:
-        output_file = Path(output_path)
-        output_file.parent.mkdir(parents=True, exist_ok=True)
 
-        with open(output_file, "w", encoding="utf-8") as file:
-            json.dump(diagnostics, file, indent=4)
+        output_file = Path(output_path)
+        output_file.parent.mkdir(
+            parents=True,
+            exist_ok=True
+        )
+
+        with open(
+            output_file,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            json.dump(
+                diagnostics,
+                file,
+                indent=4
+            )
 
     return diagnostics

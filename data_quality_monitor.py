@@ -46,6 +46,86 @@ def get_check_statuses(report):
     return statuses
 
 
+def calculate_percentage_change(previous, current):
+    """Calculate percentage change between two numeric values."""
+
+    if previous == 0:
+        return 100.0 if current > 0 else 0.0
+
+    return round(
+        ((current - previous) / abs(previous)) * 100,
+        2
+    )
+
+
+def summarize_check_statuses(report):
+    """Count PASS, WARN and FAIL checks in a report."""
+
+    summary = {
+        "PASS": 0,
+        "WARN": 0,
+        "FAIL": 0
+    }
+
+    for check in report["checks"]:
+        status = check["status"]
+
+        if status not in summary:
+            raise ValueError(
+                f"Unsupported check status: {status}"
+            )
+
+        summary[status] += 1
+
+    return summary
+
+
+def calculate_failure_trend(previous_failures, current_failures):
+    """Determine whether failed checks increased or decreased."""
+
+    difference = current_failures - previous_failures
+
+    if difference > 0:
+        trend = "INCREASED"
+    elif difference < 0:
+        trend = "DECREASED"
+    else:
+        trend = "UNCHANGED"
+
+    return {
+        "previous_failures": previous_failures,
+        "current_failures": current_failures,
+        "failure_difference": difference,
+        "trend": trend
+    }
+
+
+def classify_regression_severity(
+    overall_change,
+    failure_difference,
+    regressions
+):
+    """Classify the severity of data quality changes."""
+
+    if overall_change == "DETERIORATED":
+        if failure_difference >= 3 or any(
+            item["current_status"] == "FAIL"
+            for item in regressions
+        ):
+            return "CRITICAL"
+
+        return "MODERATE"
+
+    if overall_change == "IMPROVED":
+        return "IMPROVED"
+
+    if failure_difference > 0:
+        return "MINOR"
+
+    return "STABLE"
+
+
+
 def compare_reports(previous, current):
     """Compare two quality reports and detect regressions."""
 
@@ -108,11 +188,39 @@ def compare_reports(previous, current):
     else:
         overall_change = "UNCHANGED"
 
+    previous_check_summary = summarize_check_statuses(previous)
+    current_check_summary = summarize_check_statuses(current)
+
+    record_growth = calculate_percentage_change(
+        previous_records,
+        current_records
+    )
+
+    device_growth = calculate_percentage_change(
+        previous_devices,
+        current_devices
+    )
+
+    failure_trend = calculate_failure_trend(
+        previous_failures,
+        current_failures
+    )
+
+    severity = classify_regression_severity(
+        overall_change,
+        failure_trend["failure_difference"],
+        regressions
+    )
+
     return {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+
         "overall_change": overall_change,
         "previous_status": previous_status,
         "current_status": current_status,
+
+        "regression_severity": severity,
+
         "dataset_changes": {
             "previous_records": previous_records,
             "current_records": current_records,
@@ -121,6 +229,19 @@ def compare_reports(previous, current):
             "current_devices": current_devices,
             "device_change": device_change
         },
+
+        "dataset_growth": {
+            "record_growth_percentage": record_growth,
+            "device_growth_percentage": device_growth
+        },
+
+        "check_distribution": {
+            "previous": previous_check_summary,
+            "current": current_check_summary
+        },
+
+        "failure_trend": failure_trend,
+
         "validation_changes": {
             "previous_failures": previous_failures,
             "current_failures": current_failures,
