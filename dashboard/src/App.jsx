@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import './App.css'
 import GeoPulseMap from './GeoPulseMap'
 import { rankOpportunityLocations } from './opportunityScoring'
+import KeplerMap from './KeplerMap'
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000'
 
@@ -437,6 +438,12 @@ function App() {
         />
 
        {mapPanel()}
+<SectionTitle
+  eyebrow="ADVANCED SPATIAL VISUALIZATION"
+  title={<>Kepler.gl <em>explorer</em></>}
+  description="Explore GPS density and store locations interactively."
+/>
+<KeplerMap summary={summary} />
 
 <article className="analytics-card" style={{ marginTop: '16px', overflowX: 'auto' }}>
   <div className="card-heading">
