@@ -3,3 +3,5 @@ apache-sedona==1.9.1
 
 pandas==2.3.3
 shapely==2.1.2
+snowflake-connector-python==5.4.0
+python-dotenv
