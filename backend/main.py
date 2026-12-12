@@ -123,3 +123,42 @@ def snowflake_health():
     finally:
         if connection:
             connection.close()
+
+@app.get("/api/snowflake/density")
+def get_snowflake_density():
+    connection = None
+    try:
+        connection = get_snowflake_connection()
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT CELL_ID, LATITUDE, LONGITUDE, PINGS,
+                   ST_ASWKT(LOCATION) AS LOCATION
+            FROM GPS_DENSITY
+            ORDER BY PINGS DESC
+        """)
+
+        columns = [column[0].lower() for column in cursor.description]
+        records = [
+            dict(zip(columns, row))
+            for row in cursor.fetchall()
+        ]
+
+        cursor.close()
+
+        return {
+            "source": "Snowflake",
+            "cell_count": len(records),
+            "total_pings": sum(row["pings"] for row in records),
+            "cells": records,
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not retrieve Snowflake density data: {str(error)}",
+        )
+
+    finally:
+        if connection:
+            connection.close()
