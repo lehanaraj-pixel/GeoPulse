@@ -1,5 +1,19 @@
 ﻿import json
 from pathlib import Path
+import os
+import snowflake.connector
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+def get_snowflake_connection():
+    return snowflake.connector.connect(
+        account=os.getenv("SNOWFLAKE_ACCOUNT"),
+        user=os.getenv("SNOWFLAKE_USER"),
+        password=os.getenv("SNOWFLAKE_PASSWORD"),
+        warehouse=os.getenv("SNOWFLAKE_WAREHOUSE"),
+        database=os.getenv("SNOWFLAKE_DATABASE"),
+        schema=os.getenv("SNOWFLAKE_SCHEMA"),
+    )
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -85,3 +99,27 @@ def get_daily():
 @app.get("/api/disclaimer")
 def get_disclaimer():
     return {"disclaimer": read_summary()["disclaimer"]}
+@app.get("/api/snowflake/health")
+def snowflake_health():
+    connection = None
+    try:
+        connection = get_snowflake_connection()
+        cursor = connection.cursor()
+        cursor.execute("SELECT CURRENT_DATABASE(), CURRENT_SCHEMA(), CURRENT_WAREHOUSE()")
+        result = cursor.fetchone()
+        cursor.close()
+
+        return {
+            "status": "connected",
+            "database": result[0],
+            "schema": result[1],
+            "warehouse": result[2],
+        }
+    except Exception as error:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Snowflake connection failed: {str(error)}",
+        )
+    finally:
+        if connection:
+            connection.close()
