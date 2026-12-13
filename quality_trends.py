@@ -1,0 +1,246 @@
+
+import json
+from pathlib import Path
+from datetime import datetime, timezone
+
+
+STATUS_RANK = {
+    "PASS": 0,
+    "WARN": 1,
+    "FAIL": 2
+}
+
+
+def load_quality_history(history_path):
+    """Load and validate archived quality reports."""
+    path = Path(history_path)
+
+    if not path.exists():
+        raise FileNotFoundError(f"History file not found: {path}")
+
+    with path.open("r", encoding="utf-8") as file:
+        history = json.load(file)
+
+    if not isinstance(history, list):
+        raise ValueError("Quality history must contain a list.")
+
+    for entry in history:
+        if not isinstance(entry, dict):
+            raise ValueError("Each history entry must be a dictionary.")
+
+        if "archived_at_utc" not in entry or "report" not in entry:
+            raise ValueError("History entry is missing required fields.")
+
+    return history
+
+
+def calculate_quality_score(checks):
+    """Calculate a percentage-based score from check statuses."""
+    if not checks:
+        return None
+
+    scores = {
+        "PASS": 100,
+        "WARN": 50,
+        "FAIL": 0
+    }
+
+    total_score = 0
+
+    for check in checks:
+        status = check.get("status", "").upper()
+
+        if status not in scores:
+            raise ValueError(f"Unknown check status: {status}")
+
+        total_score += scores[status]
+
+    return round(total_score / len(checks), 2)
+
+
+def analyze_quality_trends(history):
+    """Analyze quality metrics across archived reports."""
+    snapshots = []
+
+    for entry in history:
+        report = entry["report"]
+
+        dataset = report.get("dataset", {})
+        summary = report.get("summary", {})
+        checks = report.get("checks", [])
+
+        if not isinstance(checks, list):
+            raise ValueError("Report checks must be a list.")
+
+        statuses = [
+            check.get("status", "").upper()
+            for check in checks
+        ]
+
+        for status in statuses:
+            if status not in STATUS_RANK:
+                raise ValueError(f"Unknown check status: {status}")
+
+        timestamp = entry["archived_at_utc"]
+
+        # Validate timestamp format.
+        datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+
+        snapshots.append({
+            "timestamp": timestamp,
+            "overall_status": summary.get(
+                "overall_status", "UNKNOWN"
+            ),
+            "total_records": dataset.get("total_records", 0),
+            "unique_devices": dataset.get("unique_devices", 0),
+            "pass_count": statuses.count("PASS"),
+            "warn_count": statuses.count("WARN"),
+            "fail_count": statuses.count("FAIL"),
+            "quality_score": calculate_quality_score(checks)
+        })
+
+    snapshots.sort(key=lambda item: item["timestamp"])
+
+    # Calculate changes relative to the previous report.
+    regression_count = 0
+    consecutive_regressions = 0
+    max_regression_streak = 0
+
+    for index, current in enumerate(snapshots):
+        current["record_growth_percent"] = None
+        current["is_regression"] = False
+
+        if index == 0:
+            continue
+
+        previous = snapshots[index - 1]
+
+        previous_records = previous["total_records"]
+
+        if previous_records:
+            growth = (
+                (current["total_records"] - previous_records)
+                / previous_records
+            ) * 100
+
+            current["record_growth_percent"] = round(growth, 2)
+
+        previous_status = previous["overall_status"]
+        current_status = current["overall_status"]
+
+        if (
+            previous_status in STATUS_RANK
+            and current_status in STATUS_RANK
+            and STATUS_RANK[current_status] > STATUS_RANK[previous_status]
+        ):
+            current["is_regression"] = True
+            regression_count += 1
+            consecutive_regressions += 1
+        else:
+            consecutive_regressions = 0
+
+        max_regression_streak = max(
+            max_regression_streak,
+            consecutive_regressions
+        )
+
+    return {
+        "total_snapshots": len(snapshots),
+        "regression_count": regression_count,
+        "max_regression_streak": max_regression_streak,
+        "snapshots": snapshots
+    }
+
+
+def summarize_quality_trends(trend_data):
+    """Generate an overall summary of historical quality."""
+    snapshots = trend_data["snapshots"]
+
+    if not snapshots:
+        return {
+            "message": "No historical quality reports available."
+        }
+
+    valid_scores = [
+        snapshot for snapshot in snapshots
+        if snapshot["quality_score"] is not None
+    ]
+
+    status_distribution = {
+        "PASS": 0,
+        "WARN": 0,
+        "FAIL": 0
+    }
+
+    for snapshot in snapshots:
+        status = snapshot["overall_status"]
+
+        if status in status_distribution:
+            status_distribution[status] += 1
+
+    best_report = None
+    worst_report = None
+
+    if valid_scores:
+        best_report = max(
+            valid_scores,
+            key=lambda item: item["quality_score"]
+        )
+
+        worst_report = min(
+            valid_scores,
+            key=lambda item: item["quality_score"]
+        )
+
+    return {
+        "total_snapshots": len(snapshots),
+        "status_distribution": status_distribution,
+        "regression_count": trend_data["regression_count"],
+        "max_regression_streak": trend_data["max_regression_streak"],
+        "best_quality_score": (
+            best_report["quality_score"] if best_report else None
+        ),
+        "best_quality_timestamp": (
+            best_report["timestamp"] if best_report else None
+        ),
+        "worst_quality_score": (
+            worst_report["quality_score"] if worst_report else None
+        ),
+        "worst_quality_timestamp": (
+            worst_report["timestamp"] if worst_report else None
+        )
+    }
+
+
+def generate_trend_report(history_path, output_path):
+    """Generate and save the historical quality trend report."""
+    history = load_quality_history(history_path)
+
+    trend_data = analyze_quality_trends(history)
+    summary = summarize_quality_trends(trend_data)
+
+    output = {
+        "generated_at_utc": datetime.now(
+            timezone.utc
+        ).isoformat(),
+        "summary": summary,
+        "trends": trend_data["snapshots"]
+    }
+
+    output_file = Path(output_path)
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    with output_file.open("w", encoding="utf-8") as file:
+        json.dump(output, file, indent=4)
+
+    return output
+
+
+if __name__ == "__main__":
+    result = generate_trend_report(
+        "data/quality_history.json",
+        "data/quality_trend_report.json"
+    )
+
+    print("Quality trend report generated successfully.")
+    print(json.dumps(result["summary"], indent=4))
