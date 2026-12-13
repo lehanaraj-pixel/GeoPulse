@@ -1,0 +1,198 @@
+
+import json
+import pytest
+
+from quality_trends import (
+    load_quality_history,
+    calculate_quality_score,
+    analyze_quality_trends,
+    summarize_quality_trends,
+    generate_trend_report
+)
+
+
+@pytest.fixture
+def sample_history():
+    return [
+        {
+            "archived_at_utc": "2026-12-10T10:00:00+00:00",
+            "report": {
+                "dataset": {
+                    "total_records": 1000,
+                    "unique_devices": 100
+                },
+                "summary": {
+                    "overall_status": "PASS"
+                },
+                "checks": [
+                    {"name": "missing_values", "status": "PASS"},
+                    {"name": "duplicates", "status": "PASS"},
+                    {"name": "coordinates", "status": "PASS"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-11T10:00:00+00:00",
+            "report": {
+                "dataset": {
+                    "total_records": 1500,
+                    "unique_devices": 120
+                },
+                "summary": {
+                    "overall_status": "WARN"
+                },
+                "checks": [
+                    {"name": "missing_values", "status": "PASS"},
+                    {"name": "duplicates", "status": "WARN"},
+                    {"name": "coordinates", "status": "PASS"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-12T10:00:00+00:00",
+            "report": {
+                "dataset": {
+                    "total_records": 2000,
+                    "unique_devices": 150
+                },
+                "summary": {
+                    "overall_status": "FAIL"
+                },
+                "checks": [
+                    {"name": "missing_values", "status": "FAIL"},
+                    {"name": "duplicates", "status": "WARN"},
+                    {"name": "coordinates", "status": "PASS"}
+                ]
+            }
+        }
+    ]
+
+
+def test_quality_score_all_pass():
+    checks = [
+        {"status": "PASS"},
+        {"status": "PASS"}
+    ]
+    assert calculate_quality_score(checks) == 100
+
+
+def test_quality_score_mixed_statuses():
+    checks = [
+        {"status": "PASS"},
+        {"status": "WARN"},
+        {"status": "FAIL"}
+    ]
+    assert calculate_quality_score(checks) == pytest.approx(50, abs=0.01)
+
+
+def test_quality_score_empty_checks():
+    assert calculate_quality_score([]) is None
+
+
+def test_quality_score_invalid_status():
+    checks = [{"status": "UNKNOWN"}]
+
+    with pytest.raises(ValueError):
+        calculate_quality_score(checks)
+
+
+def test_load_quality_history(tmp_path, sample_history):
+    history_file = tmp_path / "history.json"
+    history_file.write_text(json.dumps(sample_history), encoding="utf-8")
+
+    result = load_quality_history(history_file)
+
+    assert len(result) == 3
+    assert result[0]["report"]["summary"]["overall_status"] == "PASS"
+
+
+def test_load_missing_history_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        load_quality_history(tmp_path / "missing.json")
+
+
+def test_load_invalid_history_structure(tmp_path):
+    history_file = tmp_path / "invalid.json"
+    history_file.write_text(json.dumps({"report": "invalid"}), encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_quality_history(history_file)
+
+
+def test_analyze_snapshot_count(sample_history):
+    result = analyze_quality_trends(sample_history)
+
+    assert result["total_snapshots"] == 3
+    assert len(result["snapshots"]) == 3
+
+
+def test_dataset_growth_calculation(sample_history):
+    result = analyze_quality_trends(sample_history)
+
+    snapshots = result["snapshots"]
+
+    assert snapshots[0]["record_growth_percent"] is None
+    assert snapshots[1]["record_growth_percent"] == 50.0
+    assert snapshots[2]["record_growth_percent"] == pytest.approx(33.33, abs=0.01)
+
+
+def test_regression_detection(sample_history):
+    result = analyze_quality_trends(sample_history)
+
+    assert result["regression_count"] == 2
+    assert result["max_regression_streak"] == 2
+
+    snapshots = result["snapshots"]
+
+    assert snapshots[0]["is_regression"] is False
+    assert snapshots[1]["is_regression"] is True
+    assert snapshots[2]["is_regression"] is True
+
+
+def test_best_and_worst_quality_scores(sample_history):
+    trend_data = analyze_quality_trends(sample_history)
+    summary = summarize_quality_trends(trend_data)
+
+    assert summary["best_quality_score"] == 100
+    assert summary["worst_quality_score"] == pytest.approx(50, abs=0.01)
+
+
+def test_status_distribution(sample_history):
+    trend_data = analyze_quality_trends(sample_history)
+    summary = summarize_quality_trends(trend_data)
+
+    assert summary["status_distribution"] == {
+        "PASS": 1,
+        "WARN": 1,
+        "FAIL": 1
+    }
+
+
+def test_empty_trend_summary():
+    trend_data = {
+        "snapshots": [],
+        "regression_count": 0,
+        "max_regression_streak": 0
+    }
+
+    summary = summarize_quality_trends(trend_data)
+
+    assert "message" in summary
+
+
+def test_generate_trend_report(tmp_path, sample_history):
+    history_file = tmp_path / "history.json"
+    output_file = tmp_path / "output" / "trend_report.json"
+
+    history_file.write_text(json.dumps(sample_history), encoding="utf-8")
+
+    result = generate_trend_report(history_file, output_file)
+
+    assert output_file.exists()
+    assert result["summary"]["total_snapshots"] == 3
+
+    saved_report = json.loads(
+        output_file.read_text(encoding="utf-8")
+    )
+
+    assert len(saved_report["trends"]) == 3
