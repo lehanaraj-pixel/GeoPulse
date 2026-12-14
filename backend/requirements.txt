@@ -1,2 +1,4 @@
 fastapi
 uvicorn[standard]
+snowflake-connector-python==5.4.0
+python-dotenv
