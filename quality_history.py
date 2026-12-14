@@ -1,4 +1,5 @@
 
+import hashlib
 import json
 from pathlib import Path
 from datetime import datetime, timezone
@@ -62,26 +63,68 @@ class QualityHistory:
 
         return True
 
+    def _generate_fingerprint(self, report):
+        """Generate a stable hash for duplicate detection."""
+
+        normalized_report = json.dumps(
+            report,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False
+        )
+
+        return hashlib.sha256(
+            normalized_report.encode("utf-8")
+        ).hexdigest()
+
+    def _save_history(self, history):
+        """Save history atomically to reduce corruption risk."""
+
+        temporary_path = self.history_path.with_suffix(
+            self.history_path.suffix + ".tmp"
+        )
+
+        try:
+            with temporary_path.open(
+                "w", encoding="utf-8"
+            ) as file:
+                json.dump(history, file, indent=4)
+
+            temporary_path.replace(self.history_path)
+
+        finally:
+            if temporary_path.exists():
+                temporary_path.unlink()
+
     def archive_report(self, report):
-        """Add a new report to historical storage."""
+        """Archive a report while preventing duplicates."""
 
         self.validate_report(report)
 
+        fingerprint = self._generate_fingerprint(report)
         history = self.load_history()
+
+        for entry in history:
+            existing_fingerprint = self._generate_fingerprint(
+                entry["report"]
+            )
+
+            if fingerprint == existing_fingerprint:
+                raise ValueError(
+                    "Duplicate quality report already archived"
+                )
 
         entry = {
             "archived_at_utc": datetime.now(
                 timezone.utc
             ).isoformat(),
-            "report": report
+            "report": report,
+            "fingerprint": fingerprint
         }
 
         history.append(entry)
-
-        with self.history_path.open(
-            "w", encoding="utf-8"
-        ) as file:
-            json.dump(history, file, indent=4)
+        self._save_history(history)
 
         return entry
 
@@ -99,6 +142,55 @@ class QualityHistory:
         """Return the total number of archived reports."""
 
         return len(self.load_history())
+
+    def get_archive_statistics(self):
+        """Summarize the distribution of archived report statuses."""
+
+        history = self.load_history()
+
+        statistics = {
+            "total_reports": len(history),
+            "pass_count": 0,
+            "warn_count": 0,
+            "fail_count": 0,
+            "unknown_count": 0,
+            "first_archived_at": None,
+            "latest_archived_at": None
+        }
+
+        if not history:
+            return statistics
+
+        statistics["first_archived_at"] = (
+            history[0]["archived_at_utc"]
+        )
+
+        statistics["latest_archived_at"] = (
+            history[-1]["archived_at_utc"]
+        )
+
+        for entry in history:
+            status = (
+                entry.get("report", {})
+                .get("summary", {})
+                .get("overall_status", "UNKNOWN")
+            )
+
+            status = str(status).upper()
+
+            if status == "PASS":
+                statistics["pass_count"] += 1
+
+            elif status == "WARN":
+                statistics["warn_count"] += 1
+
+            elif status == "FAIL":
+                statistics["fail_count"] += 1
+
+            else:
+                statistics["unknown_count"] += 1
+
+        return statistics
 
     def get_reports_by_date(self, start_date, end_date):
         """Retrieve reports within an inclusive date range."""
@@ -128,9 +220,6 @@ class QualityHistory:
     def clear_history(self):
         """Remove all archived reports."""
 
-        with self.history_path.open(
-            "w", encoding="utf-8"
-        ) as file:
-            json.dump([], file, indent=4)
+        self._save_history([])
 
         return True
