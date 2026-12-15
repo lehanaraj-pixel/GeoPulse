@@ -5,6 +5,7 @@ import pytest
 from quality_trends import (
     load_quality_history,
     calculate_quality_score,
+    compare_check_statuses,
     analyze_quality_trends,
     summarize_quality_trends,
     generate_trend_report
@@ -21,9 +22,7 @@ def sample_history():
                     "total_records": 1000,
                     "unique_devices": 100
                 },
-                "summary": {
-                    "overall_status": "PASS"
-                },
+                "summary": {"overall_status": "PASS"},
                 "checks": [
                     {"name": "missing_values", "status": "PASS"},
                     {"name": "duplicates", "status": "PASS"},
@@ -38,9 +37,7 @@ def sample_history():
                     "total_records": 1500,
                     "unique_devices": 120
                 },
-                "summary": {
-                    "overall_status": "WARN"
-                },
+                "summary": {"overall_status": "WARN"},
                 "checks": [
                     {"name": "missing_values", "status": "PASS"},
                     {"name": "duplicates", "status": "WARN"},
@@ -55,9 +52,7 @@ def sample_history():
                     "total_records": 2000,
                     "unique_devices": 150
                 },
-                "summary": {
-                    "overall_status": "FAIL"
-                },
+                "summary": {"overall_status": "FAIL"},
                 "checks": [
                     {"name": "missing_values", "status": "FAIL"},
                     {"name": "duplicates", "status": "WARN"},
@@ -68,11 +63,10 @@ def sample_history():
     ]
 
 
+# Quality score tests
+
 def test_quality_score_all_pass():
-    checks = [
-        {"status": "PASS"},
-        {"status": "PASS"}
-    ]
+    checks = [{"status": "PASS"}, {"status": "PASS"}]
     assert calculate_quality_score(checks) == 100
 
 
@@ -90,11 +84,11 @@ def test_quality_score_empty_checks():
 
 
 def test_quality_score_invalid_status():
-    checks = [{"status": "UNKNOWN"}]
-
     with pytest.raises(ValueError):
-        calculate_quality_score(checks)
+        calculate_quality_score([{"status": "UNKNOWN"}])
 
+
+# History loading tests
 
 def test_load_quality_history(tmp_path, sample_history):
     history_file = tmp_path / "history.json"
@@ -113,11 +107,15 @@ def test_load_missing_history_file(tmp_path):
 
 def test_load_invalid_history_structure(tmp_path):
     history_file = tmp_path / "invalid.json"
-    history_file.write_text(json.dumps({"report": "invalid"}), encoding="utf-8")
+    history_file.write_text(
+        json.dumps({"report": "invalid"}), encoding="utf-8"
+    )
 
     with pytest.raises(ValueError):
         load_quality_history(history_file)
 
+
+# Trend analysis tests
 
 def test_analyze_snapshot_count(sample_history):
     result = analyze_quality_trends(sample_history)
@@ -128,12 +126,13 @@ def test_analyze_snapshot_count(sample_history):
 
 def test_dataset_growth_calculation(sample_history):
     result = analyze_quality_trends(sample_history)
-
     snapshots = result["snapshots"]
 
     assert snapshots[0]["record_growth_percent"] is None
     assert snapshots[1]["record_growth_percent"] == 50.0
-    assert snapshots[2]["record_growth_percent"] == pytest.approx(33.33, abs=0.01)
+    assert snapshots[2]["record_growth_percent"] == pytest.approx(
+        33.33, abs=0.01
+    )
 
 
 def test_regression_detection(sample_history):
@@ -176,7 +175,6 @@ def test_empty_trend_summary():
     }
 
     summary = summarize_quality_trends(trend_data)
-
     assert "message" in summary
 
 
@@ -196,3 +194,73 @@ def test_generate_trend_report(tmp_path, sample_history):
     )
 
     assert len(saved_report["trends"]) == 3
+
+
+# Check-level regression detection tests
+
+def test_check_regression():
+    previous = [{"name": "duplicates", "status": "PASS"}]
+    current = [{"name": "duplicates", "status": "FAIL"}]
+
+    result = compare_check_statuses(previous, current)
+
+    assert result[0]["change"] == "REGRESSED"
+
+
+def test_check_improvement():
+    previous = [{"name": "duplicates", "status": "FAIL"}]
+    current = [{"name": "duplicates", "status": "PASS"}]
+
+    result = compare_check_statuses(previous, current)
+
+    assert result[0]["change"] == "IMPROVED"
+
+
+def test_check_unchanged():
+    previous = [{"name": "duplicates", "status": "PASS"}]
+    current = [{"name": "duplicates", "status": "PASS"}]
+
+    result = compare_check_statuses(previous, current)
+
+    assert result[0]["change"] == "UNCHANGED"
+
+
+def test_new_check_detection():
+    previous = [{"name": "duplicates", "status": "PASS"}]
+    current = [
+        {"name": "duplicates", "status": "PASS"},
+        {"name": "coordinates", "status": "PASS"}
+    ]
+
+    result = compare_check_statuses(previous, current)
+
+    new_changes = [item for item in result if item["change"] == "NEW"]
+
+    assert len(new_changes) == 1
+    assert new_changes[0]["check_name"] == "coordinates"
+
+
+def test_missing_check_detection():
+    previous = [
+        {"name": "duplicates", "status": "PASS"},
+        {"name": "coordinates", "status": "PASS"}
+    ]
+    current = [{"name": "duplicates", "status": "PASS"}]
+
+    result = compare_check_statuses(previous, current)
+
+    missing = [item for item in result if item["change"] == "MISSING"]
+
+    assert len(missing) == 1
+    assert missing[0]["check_name"] == "coordinates"
+
+
+def test_duplicate_check_names_rejected():
+    previous = [
+        {"name": "duplicates", "status": "PASS"},
+        {"name": "duplicates", "status": "FAIL"}
+    ]
+    current = [{"name": "duplicates", "status": "PASS"}]
+
+    with pytest.raises(ValueError, match="Duplicate check name"):
+        compare_check_statuses(previous, current)

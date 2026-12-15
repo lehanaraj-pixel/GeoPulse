@@ -58,9 +58,70 @@ def calculate_quality_score(checks):
     return round(total_score / len(checks), 2)
 
 
+def compare_check_statuses(previous_checks, current_checks):
+    """Compare individual validation check statuses between reports."""
+
+    def build_check_map(checks):
+        check_map = {}
+
+        for check in checks:
+            name = check.get("name")
+            status = check.get("status", "").upper()
+
+            if not name:
+                raise ValueError("Every check must have a name")
+
+            if name in check_map:
+                raise ValueError(f"Duplicate check name: {name}")
+
+            if status not in STATUS_RANK:
+                raise ValueError(f"Unknown check status: {status}")
+
+            check_map[name] = status
+
+        return check_map
+
+    previous = build_check_map(previous_checks)
+    current = build_check_map(current_checks)
+
+    changes = []
+
+    for name in current:
+        current_status = current[name]
+        previous_status = previous.get(name)
+
+        if previous_status is None:
+            change = "NEW"
+        elif current_status == previous_status:
+            change = "UNCHANGED"
+        elif STATUS_RANK[current_status] > STATUS_RANK[previous_status]:
+            change = "REGRESSED"
+        else:
+            change = "IMPROVED"
+
+        changes.append({
+            "check_name": name,
+            "previous_status": previous_status,
+            "current_status": current_status,
+            "change": change
+        })
+
+    for name in previous:
+        if name not in current:
+            changes.append({
+                "check_name": name,
+                "previous_status": previous[name],
+                "current_status": None,
+                "change": "MISSING"
+            })
+
+    return changes
+
+
 def analyze_quality_trends(history):
     """Analyze quality metrics across archived reports."""
     snapshots = []
+    previous_checks = None
 
     for entry in history:
         report = entry["report"]
@@ -86,7 +147,7 @@ def analyze_quality_trends(history):
         # Validate timestamp format.
         datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
 
-        snapshots.append({
+        snapshot = {
             "timestamp": timestamp,
             "overall_status": summary.get(
                 "overall_status", "UNKNOWN"
@@ -96,8 +157,18 @@ def analyze_quality_trends(history):
             "pass_count": statuses.count("PASS"),
             "warn_count": statuses.count("WARN"),
             "fail_count": statuses.count("FAIL"),
-            "quality_score": calculate_quality_score(checks)
-        })
+            "quality_score": calculate_quality_score(checks),
+            "check_changes": []
+        }
+
+        if previous_checks is not None:
+            snapshot["check_changes"] = compare_check_statuses(
+                previous_checks,
+                checks
+            )
+
+        previous_checks = checks
+        snapshots.append(snapshot)
 
     snapshots.sort(key=lambda item: item["timestamp"])
 
