@@ -219,8 +219,68 @@ def analyze_quality_trends(history):
         "total_snapshots": len(snapshots),
         "regression_count": regression_count,
         "max_regression_streak": max_regression_streak,
+        "check_analytics": analyze_check_history(history),
         "snapshots": snapshots
     }
+
+
+def analyze_check_history(history):
+    """Calculate historical statistics for each validation check."""
+
+    analytics = {}
+
+    for entry in history:
+        report = entry.get("report", {})
+        checks = report.get("checks", [])
+
+        if not isinstance(checks, list):
+            raise ValueError("Report checks must be a list.")
+
+        seen_checks = set()
+
+        for check in checks:
+            name = check.get("name")
+            status = check.get("status", "").upper()
+
+            if not name:
+                raise ValueError("Every check must have a name.")
+
+            if name in seen_checks:
+                raise ValueError(f"Duplicate check name: {name}")
+
+            seen_checks.add(name)
+
+            if status not in STATUS_RANK:
+                raise ValueError(f"Unknown check status: {status}")
+
+            if name not in analytics:
+                analytics[name] = {
+                    "total_runs": 0,
+                    "pass_count": 0,
+                    "warn_count": 0,
+                    "fail_count": 0,
+                    "success_rate": 0.0
+                }
+
+            stats = analytics[name]
+            stats["total_runs"] += 1
+
+            if status == "PASS":
+                stats["pass_count"] += 1
+            elif status == "WARN":
+                stats["warn_count"] += 1
+            elif status == "FAIL":
+                stats["fail_count"] += 1
+
+    for stats in analytics.values():
+        total = stats["total_runs"]
+        stats["success_rate"] = round(
+            (stats["pass_count"] / total) * 100,
+            2
+        )
+
+    return analytics
+
 
 
 def summarize_quality_trends(trend_data):
