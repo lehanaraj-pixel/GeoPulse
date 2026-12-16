@@ -357,3 +357,37 @@ def test_check_history_empty():
     result = analyze_check_history([])
 
     assert result == {}
+
+
+def test_check_comparison_uses_chronological_order(sample_history):
+    # Intentionally provide reports in an unsorted order.
+    unsorted_history = [
+        sample_history[2],  # Dec 12 - FAIL
+        sample_history[0],  # Dec 10 - PASS
+        sample_history[1]   # Dec 11 - WARN
+    ]
+
+    result = analyze_quality_trends(unsorted_history)
+    snapshots = result["snapshots"]
+
+    # Verify chronological sorting.
+    assert snapshots[0]["timestamp"] == "2026-12-10T10:00:00+00:00"
+    assert snapshots[1]["timestamp"] == "2026-12-11T10:00:00+00:00"
+    assert snapshots[2]["timestamp"] == "2026-12-12T10:00:00+00:00"
+
+    # Verify check-level changes use chronological comparisons.
+    day_11_changes = snapshots[1]["check_changes"]
+    day_12_changes = snapshots[2]["check_changes"]
+
+    missing_values_day_11 = next(
+        item for item in day_11_changes
+        if item["check_name"] == "missing_values"
+    )
+
+    missing_values_day_12 = next(
+        item for item in day_12_changes
+        if item["check_name"] == "missing_values"
+    )
+
+    assert missing_values_day_11["change"] == "UNCHANGED"
+    assert missing_values_day_12["change"] == "REGRESSED"

@@ -118,8 +118,16 @@ def compare_check_statuses(previous_checks, current_checks):
     return changes
 
 
+
 def analyze_quality_trends(history):
-    """Analyze quality metrics across archived reports."""
+    """Analyze quality metrics across archived reports chronologically."""
+
+    # Sort reports BEFORE comparing consecutive check statuses.
+    history = sorted(
+        history,
+        key=lambda entry: entry["archived_at_utc"]
+    )
+
     snapshots = []
     previous_checks = None
 
@@ -170,9 +178,6 @@ def analyze_quality_trends(history):
         previous_checks = checks
         snapshots.append(snapshot)
 
-    snapshots.sort(key=lambda item: item["timestamp"])
-
-    # Calculate changes relative to the previous report.
     regression_count = 0
     consecutive_regressions = 0
     max_regression_streak = 0
@@ -185,7 +190,6 @@ def analyze_quality_trends(history):
             continue
 
         previous = snapshots[index - 1]
-
         previous_records = previous["total_records"]
 
         if previous_records:
@@ -222,6 +226,7 @@ def analyze_quality_trends(history):
         "check_analytics": analyze_check_history(history),
         "snapshots": snapshots
     }
+
 
 
 def analyze_check_history(history):
