@@ -6,6 +6,7 @@ from quality_trends import (
     load_quality_history,
     calculate_quality_score,
     compare_check_statuses,
+    analyze_check_history,
     analyze_quality_trends,
     summarize_quality_trends,
     generate_trend_report
@@ -264,3 +265,95 @@ def test_duplicate_check_names_rejected():
 
     with pytest.raises(ValueError, match="Duplicate check name"):
         compare_check_statuses(previous, current)
+
+
+# Per-check historical analytics tests
+
+def test_check_history_status_counts(sample_history):
+    result = analyze_check_history(sample_history)
+
+    assert result["missing_values"]["total_runs"] == 3
+    assert result["missing_values"]["pass_count"] == 2
+    assert result["missing_values"]["warn_count"] == 0
+    assert result["missing_values"]["fail_count"] == 1
+
+
+def test_check_history_success_rate(sample_history):
+    result = analyze_check_history(sample_history)
+
+    assert result["missing_values"]["success_rate"] == pytest.approx(
+        66.67, abs=0.01
+    )
+    assert result["duplicates"]["success_rate"] == pytest.approx(
+        33.33, abs=0.01
+    )
+    assert result["coordinates"]["success_rate"] == 100.0
+
+
+def test_check_history_multiple_reports(sample_history):
+    result = analyze_check_history(sample_history)
+
+    assert result["duplicates"]["total_runs"] == 3
+    assert result["duplicates"]["warn_count"] == 2
+    assert result["duplicates"]["pass_count"] == 1
+
+
+def test_check_history_missing_check():
+    history = [
+        {
+            "report": {
+                "checks": [
+                    {"name": "duplicates", "status": "PASS"}
+                ]
+            }
+        },
+        {
+            "report": {
+                "checks": [
+                    {"name": "coordinates", "status": "PASS"}
+                ]
+            }
+        }
+    ]
+
+    result = analyze_check_history(history)
+
+    assert result["duplicates"]["total_runs"] == 1
+    assert result["coordinates"]["total_runs"] == 1
+
+
+def test_check_history_duplicate_names_rejected():
+    history = [
+        {
+            "report": {
+                "checks": [
+                    {"name": "duplicates", "status": "PASS"},
+                    {"name": "duplicates", "status": "FAIL"}
+                ]
+            }
+        }
+    ]
+
+    with pytest.raises(ValueError, match="Duplicate check name"):
+        analyze_check_history(history)
+
+
+def test_check_history_invalid_status_rejected():
+    history = [
+        {
+            "report": {
+                "checks": [
+                    {"name": "duplicates", "status": "UNKNOWN"}
+                ]
+            }
+        }
+    ]
+
+    with pytest.raises(ValueError, match="Unknown check status"):
+        analyze_check_history(history)
+
+
+def test_check_history_empty():
+    result = analyze_check_history([])
+
+    assert result == {}
