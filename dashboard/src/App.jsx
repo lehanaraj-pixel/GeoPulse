@@ -53,6 +53,9 @@ function App() {
   const [summary, setSummary] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [snowflakeCells, setSnowflakeCells] = useState([])
+const [densityLoading, setDensityLoading] = useState(true)
+const [densityError, setDensityError] = useState('')
   const [period, setPeriod] = useState('30 days')
   const [activeNav, setActiveNav] = useState('Overview')
   const [selectedLayer, setSelectedLayer] = useState('Footfall density')
@@ -68,6 +71,20 @@ function App() {
       .then((data) => setSummary(data))
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false))
+  }, [])
+    useEffect(() => {
+    fetch(`${API_BASE_URL}/api/snowflake/density`)
+      .then((response) => {
+        if (!response.ok) {
+          throw new Error('Could not load Snowflake GPS density data.')
+        }
+        return response.json()
+      })
+      .then((data) => {
+        setSnowflakeCells(data.cells || [])
+      })
+      .catch((err) => setDensityError(err.message))
+      .finally(() => setDensityLoading(false))
   }, [])
 
   if (loading) {
@@ -194,9 +211,10 @@ function App() {
     <div className="map-layout">
       <div className="map-canvas">
         <GeoPulseMap
-          summary={summary}
-          selectedLayer={layer}
-        />
+  summary={summary}
+  selectedLayer={layer}
+  densityCells={snowflakeCells}
+/>
 
 <div className="map-legend">
   {layer === 'Opportunity zones' ? (

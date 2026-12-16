@@ -23,7 +23,7 @@ function FitMap({ points }) {
   return null
 }
 
-export default function GeoPulseMap({ summary, selectedLayer }) {
+export default function GeoPulseMap({ summary, selectedLayer, densityCells = [] }) {
   const stores = summary?.stores || {}
   const storeA = stores.store_a
   const storeB = stores.store_b
@@ -41,7 +41,9 @@ export default function GeoPulseMap({ summary, selectedLayer }) {
     ? [Number(storeB.latitude), Number(storeB.longitude)]
     : null
 
-  const cells = summary?.density_grid?.cells || []
+  const cells = densityCells.length
+  ? densityCells
+  : summary?.density_grid?.cells || []
 
   const showDensity = selectedLayer === 'Footfall density'
   const showCatchments = selectedLayer === 'Store catchments'
