@@ -10,6 +10,10 @@ STATUS_RANK = {
     "FAIL": 2
 }
 
+FAILURE_RATE_THRESHOLD = 50.0
+AT_RISK_THRESHOLD = 20.0
+MIN_RECURRING_FAILURES = 2
+
 
 def load_quality_history(history_path):
     """Load and validate archived quality reports."""
@@ -30,6 +34,9 @@ def load_quality_history(history_path):
 
         if "archived_at_utc" not in entry or "report" not in entry:
             raise ValueError("History entry is missing required fields.")
+
+        if not isinstance(entry["report"], dict):
+            raise ValueError("Report must be a dictionary.")
 
     return history
 
@@ -69,7 +76,7 @@ def compare_check_statuses(previous_checks, current_checks):
             status = check.get("status", "").upper()
 
             if not name:
-                raise ValueError("Every check must have a name")
+                raise ValueError("Every check must have a name.")
 
             if name in check_map:
                 raise ValueError(f"Duplicate check name: {name}")
@@ -118,11 +125,115 @@ def compare_check_statuses(previous_checks, current_checks):
     return changes
 
 
+def analyze_check_history(history):
+    """Calculate historical statistics for each validation check."""
+    analytics = {}
+
+    for entry in history:
+        report = entry.get("report", {})
+        checks = report.get("checks", [])
+
+        if not isinstance(checks, list):
+            raise ValueError("Report checks must be a list.")
+
+        seen_checks = set()
+
+        for check in checks:
+            name = check.get("name")
+            status = check.get("status", "").upper()
+
+            if not name:
+                raise ValueError("Every check must have a name.")
+
+            if name in seen_checks:
+                raise ValueError(f"Duplicate check name: {name}")
+
+            seen_checks.add(name)
+
+            if status not in STATUS_RANK:
+                raise ValueError(f"Unknown check status: {status}")
+
+            if name not in analytics:
+                analytics[name] = {
+                    "total_runs": 0,
+                    "pass_count": 0,
+                    "warn_count": 0,
+                    "fail_count": 0,
+                    "success_rate": 0.0,
+                    "failure_rate": 0.0
+                }
+
+            stats = analytics[name]
+            stats["total_runs"] += 1
+
+            if status == "PASS":
+                stats["pass_count"] += 1
+            elif status == "WARN":
+                stats["warn_count"] += 1
+            elif status == "FAIL":
+                stats["fail_count"] += 1
+
+    for stats in analytics.values():
+        total = stats["total_runs"]
+
+        stats["success_rate"] = round(
+            (stats["pass_count"] / total) * 100,
+            2
+        )
+
+        stats["failure_rate"] = round(
+            (stats["fail_count"] / total) * 100,
+            2
+        )
+
+    return analytics
+
+
+def identify_recurring_failures(check_analytics):
+    """Identify checks with repeated and high-frequency failures."""
+    recurring_failures = []
+
+    for name, stats in check_analytics.items():
+        failure_rate = stats["failure_rate"]
+        fail_count = stats["fail_count"]
+
+        if (
+            fail_count >= MIN_RECURRING_FAILURES
+            and failure_rate >= FAILURE_RATE_THRESHOLD
+        ):
+            classification = "RECURRING_FAILURE"
+
+        elif failure_rate >= AT_RISK_THRESHOLD:
+            classification = "AT_RISK"
+
+        else:
+            classification = "HEALTHY"
+
+        stats["classification"] = classification
+
+        if classification == "RECURRING_FAILURE":
+            recurring_failures.append({
+                "check_name": name,
+                "total_runs": stats["total_runs"],
+                "fail_count": fail_count,
+                "failure_rate": failure_rate,
+                "classification": classification
+            })
+
+    recurring_failures.sort(
+        key=lambda item: (
+            -item["failure_rate"],
+            -item["fail_count"],
+            item["check_name"]
+        )
+    )
+
+    return recurring_failures
+
 
 def analyze_quality_trends(history):
     """Analyze quality metrics across archived reports chronologically."""
 
-    # Sort reports BEFORE comparing consecutive check statuses.
     history = sorted(
         history,
         key=lambda entry: entry["archived_at_utc"]
@@ -152,7 +263,6 @@ def analyze_quality_trends(history):
 
         timestamp = entry["archived_at_utc"]
 
-        # Validate timestamp format.
         datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
 
         snapshot = {
@@ -219,73 +329,20 @@ def analyze_quality_trends(history):
             consecutive_regressions
         )
 
+    check_analytics = analyze_check_history(history)
+
+    recurring_failures = identify_recurring_failures(
+        check_analytics
+    )
+
     return {
         "total_snapshots": len(snapshots),
         "regression_count": regression_count,
         "max_regression_streak": max_regression_streak,
-        "check_analytics": analyze_check_history(history),
+        "check_analytics": check_analytics,
+        "recurring_failures": recurring_failures,
         "snapshots": snapshots
     }
-
-
-
-def analyze_check_history(history):
-    """Calculate historical statistics for each validation check."""
-
-    analytics = {}
-
-    for entry in history:
-        report = entry.get("report", {})
-        checks = report.get("checks", [])
-
-        if not isinstance(checks, list):
-            raise ValueError("Report checks must be a list.")
-
-        seen_checks = set()
-
-        for check in checks:
-            name = check.get("name")
-            status = check.get("status", "").upper()
-
-            if not name:
-                raise ValueError("Every check must have a name.")
-
-            if name in seen_checks:
-                raise ValueError(f"Duplicate check name: {name}")
-
-            seen_checks.add(name)
-
-            if status not in STATUS_RANK:
-                raise ValueError(f"Unknown check status: {status}")
-
-            if name not in analytics:
-                analytics[name] = {
-                    "total_runs": 0,
-                    "pass_count": 0,
-                    "warn_count": 0,
-                    "fail_count": 0,
-                    "success_rate": 0.0
-                }
-
-            stats = analytics[name]
-            stats["total_runs"] += 1
-
-            if status == "PASS":
-                stats["pass_count"] += 1
-            elif status == "WARN":
-                stats["warn_count"] += 1
-            elif status == "FAIL":
-                stats["fail_count"] += 1
-
-    for stats in analytics.values():
-        total = stats["total_runs"]
-        stats["success_rate"] = round(
-            (stats["pass_count"] / total) * 100,
-            2
-        )
-
-    return analytics
-
 
 
 def summarize_quality_trends(trend_data):
@@ -328,6 +385,26 @@ def summarize_quality_trends(trend_data):
             key=lambda item: item["quality_score"]
         )
 
+    check_analytics = trend_data.get("check_analytics", {})
+
+    most_failing_check = None
+
+    if check_analytics:
+        candidate = max(
+            check_analytics.items(),
+            key=lambda item: item[1]["fail_count"]
+        )
+
+        if candidate[1]["fail_count"] > 0:
+            most_failing_check = {
+                "check_name": candidate[0],
+                "fail_count": candidate[1]["fail_count"]
+            }
+
+    recurring_failures = trend_data.get(
+        "recurring_failures", []
+    )
+
     return {
         "total_snapshots": len(snapshots),
         "status_distribution": status_distribution,
@@ -344,7 +421,10 @@ def summarize_quality_trends(trend_data):
         ),
         "worst_quality_timestamp": (
             worst_report["timestamp"] if worst_report else None
-        )
+        ),
+        "most_failing_check": most_failing_check,
+        "recurring_failure_count": len(recurring_failures),
+        "recurring_failures": recurring_failures
     }
 
 
@@ -360,6 +440,8 @@ def generate_trend_report(history_path, output_path):
             timezone.utc
         ).isoformat(),
         "summary": summary,
+        "check_analytics": trend_data["check_analytics"],
+        "recurring_failures": trend_data["recurring_failures"],
         "trends": trend_data["snapshots"]
     }
 

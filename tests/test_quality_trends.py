@@ -64,7 +64,9 @@ def sample_history():
     ]
 
 
-# Quality score tests
+# ============================================================
+# QUALITY SCORE TESTS
+# ============================================================
 
 def test_quality_score_all_pass():
     checks = [{"status": "PASS"}, {"status": "PASS"}]
@@ -89,7 +91,9 @@ def test_quality_score_invalid_status():
         calculate_quality_score([{"status": "UNKNOWN"}])
 
 
-# History loading tests
+# ============================================================
+# HISTORY LOADING TESTS
+# ============================================================
 
 def test_load_quality_history(tmp_path, sample_history):
     history_file = tmp_path / "history.json"
@@ -116,7 +120,9 @@ def test_load_invalid_history_structure(tmp_path):
         load_quality_history(history_file)
 
 
-# Trend analysis tests
+# ============================================================
+# TREND ANALYSIS TESTS
+# ============================================================
 
 def test_analyze_snapshot_count(sample_history):
     result = analyze_quality_trends(sample_history)
@@ -197,7 +203,9 @@ def test_generate_trend_report(tmp_path, sample_history):
     assert len(saved_report["trends"]) == 3
 
 
-# Check-level regression detection tests
+# ============================================================
+# CHECK-LEVEL REGRESSION DETECTION TESTS
+# ============================================================
 
 def test_check_regression():
     previous = [{"name": "duplicates", "status": "PASS"}]
@@ -235,7 +243,9 @@ def test_new_check_detection():
 
     result = compare_check_statuses(previous, current)
 
-    new_changes = [item for item in result if item["change"] == "NEW"]
+    new_changes = [
+        item for item in result if item["change"] == "NEW"
+    ]
 
     assert len(new_changes) == 1
     assert new_changes[0]["check_name"] == "coordinates"
@@ -250,7 +260,9 @@ def test_missing_check_detection():
 
     result = compare_check_statuses(previous, current)
 
-    missing = [item for item in result if item["change"] == "MISSING"]
+    missing = [
+        item for item in result if item["change"] == "MISSING"
+    ]
 
     assert len(missing) == 1
     assert missing[0]["check_name"] == "coordinates"
@@ -267,7 +279,9 @@ def test_duplicate_check_names_rejected():
         compare_check_statuses(previous, current)
 
 
-# Per-check historical analytics tests
+# ============================================================
+# PER-CHECK HISTORICAL ANALYTICS TESTS
+# ============================================================
 
 def test_check_history_status_counts(sample_history):
     result = analyze_check_history(sample_history)
@@ -362,20 +376,18 @@ def test_check_history_empty():
 def test_check_comparison_uses_chronological_order(sample_history):
     # Intentionally provide reports in an unsorted order.
     unsorted_history = [
-        sample_history[2],  # Dec 12 - FAIL
-        sample_history[0],  # Dec 10 - PASS
-        sample_history[1]   # Dec 11 - WARN
+        sample_history[2],
+        sample_history[0],
+        sample_history[1]
     ]
 
     result = analyze_quality_trends(unsorted_history)
     snapshots = result["snapshots"]
 
-    # Verify chronological sorting.
     assert snapshots[0]["timestamp"] == "2026-12-10T10:00:00+00:00"
     assert snapshots[1]["timestamp"] == "2026-12-11T10:00:00+00:00"
     assert snapshots[2]["timestamp"] == "2026-12-12T10:00:00+00:00"
 
-    # Verify check-level changes use chronological comparisons.
     day_11_changes = snapshots[1]["check_changes"]
     day_12_changes = snapshots[2]["check_changes"]
 
@@ -391,3 +403,148 @@ def test_check_comparison_uses_chronological_order(sample_history):
 
     assert missing_values_day_11["change"] == "UNCHANGED"
     assert missing_values_day_12["change"] == "REGRESSED"
+
+
+# ============================================================
+# RECURRING DATA QUALITY FAILURE TESTS
+# ============================================================
+
+def test_recurring_failure_detected():
+    history = [
+        {
+            "archived_at_utc": "2026-12-16T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "missing_values", "status": "FAIL"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-17T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "missing_values", "status": "FAIL"}
+                ]
+            }
+        }
+    ]
+
+    result = analyze_quality_trends(history)
+    check = result["check_analytics"]["missing_values"]
+
+    assert check["fail_count"] == 2
+    assert check["failure_rate"] == 100.0
+    assert check["classification"] == "RECURRING_FAILURE"
+    assert len(result["recurring_failures"]) == 1
+
+
+def test_at_risk_check_classification():
+    history = [
+        {
+            "archived_at_utc": "2026-12-15T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "missing_values", "status": "FAIL"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-16T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "missing_values", "status": "PASS"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-17T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "missing_values", "status": "PASS"}
+                ]
+            }
+        }
+    ]
+
+    result = analyze_quality_trends(history)
+    check = result["check_analytics"]["missing_values"]
+
+    assert check["failure_rate"] == 33.33
+    assert check["classification"] == "AT_RISK"
+
+
+def test_healthy_check_classification():
+    history = [
+        {
+            "archived_at_utc": "2026-12-16T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "duplicates", "status": "PASS"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-17T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "duplicates", "status": "PASS"}
+                ]
+            }
+        }
+    ]
+
+    result = analyze_quality_trends(history)
+
+    assert (
+        result["check_analytics"]["duplicates"]["classification"]
+        == "HEALTHY"
+    )
+
+
+def test_recurring_failures_sorted_by_failure_rate():
+    history = [
+        {
+            "archived_at_utc": "2026-12-16T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "check_a", "status": "FAIL"},
+                    {"name": "check_b", "status": "FAIL"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-17T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "check_a", "status": "FAIL"},
+                    {"name": "check_b", "status": "FAIL"}
+                ]
+            }
+        },
+        {
+            "archived_at_utc": "2026-12-18T10:00:00+00:00",
+            "report": {
+                "checks": [
+                    {"name": "check_b", "status": "PASS"}
+                ]
+            }
+        }
+    ]
+
+    result = analyze_quality_trends(history)
+    failures = result["recurring_failures"]
+
+    assert [item["check_name"] for item in failures] == [
+        "check_a",
+        "check_b"
+    ]
+
+    assert failures[0]["failure_rate"] == 100.0
+    assert failures[1]["failure_rate"] == pytest.approx(66.67, abs=0.01)
+
+
+def test_empty_history_has_no_recurring_failures():
+    result = analyze_quality_trends([])
+
+    assert result["check_analytics"] == {}
+    assert result["recurring_failures"] == []
