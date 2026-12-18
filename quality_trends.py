@@ -1,4 +1,4 @@
-
+import csv
 import json
 from pathlib import Path
 from datetime import datetime, timezone
@@ -452,6 +452,88 @@ def generate_trend_report(history_path, output_path):
         json.dump(output, file, indent=4)
 
     return output
+
+def export_snapshot_trends_csv(trend_data, output_path):
+    """
+    Export historical snapshot trends to a CSV file.
+
+    Each row represents one historical quality-validation run.
+    """
+    snapshots = trend_data.get("snapshots", [])
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fieldnames = [
+        "timestamp",
+        "quality_score",
+        "overall_status",
+        "total_records",
+        "unique_devices",
+        "is_regression",
+        "record_growth_percent"
+    ]
+
+    with output_path.open("w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for snapshot in snapshots:
+            writer.writerow({
+                "timestamp": snapshot.get("timestamp"),
+                "quality_score": snapshot.get("quality_score"),
+                "overall_status": snapshot.get("overall_status"),
+                "total_records": snapshot.get("total_records"),
+                "unique_devices": snapshot.get("unique_devices"),
+                "is_regression": snapshot.get("is_regression"),
+                "record_growth_percent": snapshot.get(
+                    "record_growth_percent"
+                )
+            })
+
+    return output_path
+
+
+def export_check_analytics_csv(trend_data, output_path):
+    """
+    Export per-check historical analytics to a CSV file.
+
+    Each row represents one validation check.
+    """
+    check_analytics = trend_data.get("check_analytics", {})
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fieldnames = [
+        "check_name",
+        "total_runs",
+        "pass_count",
+        "warn_count",
+        "fail_count",
+        "success_rate",
+        "failure_rate",
+        "classification"
+    ]
+
+    with output_path.open("w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for check_name, stats in sorted(check_analytics.items()):
+            writer.writerow({
+                "check_name": check_name,
+                "total_runs": stats.get("total_runs"),
+                "pass_count": stats.get("pass_count"),
+                "warn_count": stats.get("warn_count"),
+                "fail_count": stats.get("fail_count"),
+                "success_rate": stats.get("success_rate"),
+                "failure_rate": stats.get("failure_rate"),
+                "classification": stats.get("classification")
+            })
+
+    return output_path
+
 
 
 if __name__ == "__main__":
