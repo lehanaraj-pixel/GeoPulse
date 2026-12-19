@@ -1,4 +1,6 @@
+import csv
 
+from quality_trends import export_recurring_failures_csv
 import csv
 import json
 import pytest
@@ -621,6 +623,51 @@ def test_export_empty_check_analytics(tmp_path):
     result = export_check_analytics_csv(
         {"check_analytics": {}},
         output_file,
+    )
+
+    assert result.exists()
+
+    with result.open("r", encoding="utf-8", newline="") as file:
+        rows = list(csv.DictReader(file))
+
+    assert rows == []
+
+def test_export_recurring_failures_csv(tmp_path):
+    trend_data = {
+        "recurring_failures": [
+            {
+                "check_name": "missing_values",
+                "total_runs": 3,
+                "fail_count": 3,
+                "failure_rate": 100.0,
+                "classification": "RECURRING_FAILURE"
+            }
+        ]
+    }
+
+    output_file = tmp_path / "exports" / "recurring_failures.csv"
+
+    result = export_recurring_failures_csv(trend_data, output_file)
+
+    assert result.exists()
+
+    with result.open("r", encoding="utf-8", newline="") as file:
+        rows = list(csv.DictReader(file))
+
+    assert len(rows) == 1
+    assert rows[0]["check_name"] == "missing_values"
+    assert rows[0]["total_runs"] == "3"
+    assert rows[0]["fail_count"] == "3"
+    assert rows[0]["failure_rate"] == "100.0"
+    assert rows[0]["classification"] == "RECURRING_FAILURE"
+
+
+def test_export_empty_recurring_failures(tmp_path):
+    output_file = tmp_path / "empty_failures.csv"
+
+    result = export_recurring_failures_csv(
+        {"recurring_failures": []},
+        output_file
     )
 
     assert result.exists()

@@ -535,6 +535,40 @@ def export_check_analytics_csv(trend_data, output_path):
     return output_path
 
 
+def export_recurring_failures_csv(trend_data, output_path):
+    """
+    Export recurring data quality failures to a CSV file.
+
+    Each row represents one recurring validation failure.
+    """
+    recurring_failures = trend_data.get("recurring_failures", [])
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    fieldnames = [
+        "check_name",
+        "total_runs",
+        "fail_count",
+        "failure_rate",
+        "classification"
+    ]
+
+    with output_path.open("w", newline="", encoding="utf-8") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+        writer.writeheader()
+
+        for failure in recurring_failures:
+            writer.writerow({
+                "check_name": failure.get("check_name"),
+                "total_runs": failure.get("total_runs"),
+                "fail_count": failure.get("fail_count"),
+                "failure_rate": failure.get("failure_rate"),
+                "classification": failure.get("classification")
+            })
+
+    return output_path
+
 
 if __name__ == "__main__":
     result = generate_trend_report(
