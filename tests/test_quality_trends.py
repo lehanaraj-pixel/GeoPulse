@@ -1,6 +1,4 @@
-import csv
 
-from quality_trends import export_recurring_failures_csv
 import csv
 import json
 import pytest
@@ -15,6 +13,8 @@ from quality_trends import (
     generate_trend_report,
     export_snapshot_trends_csv,
     export_check_analytics_csv,
+    export_recurring_failures_csv,
+    export_quality_summary_csv,
 )
 
 
@@ -632,6 +632,7 @@ def test_export_empty_check_analytics(tmp_path):
 
     assert rows == []
 
+
 def test_export_recurring_failures_csv(tmp_path):
     trend_data = {
         "recurring_failures": [
@@ -640,7 +641,7 @@ def test_export_recurring_failures_csv(tmp_path):
                 "total_runs": 3,
                 "fail_count": 3,
                 "failure_rate": 100.0,
-                "classification": "RECURRING_FAILURE"
+                "classification": "RECURRING_FAILURE",
             }
         ]
     }
@@ -676,3 +677,43 @@ def test_export_empty_recurring_failures(tmp_path):
         rows = list(csv.DictReader(file))
 
     assert rows == []
+
+
+def test_export_quality_summary_csv(tmp_path):
+    summary = {
+        "total_snapshots": 3,
+        "status_distribution": {
+            "PASS": 1,
+            "WARN": 1,
+            "FAIL": 1,
+        },
+        "regression_count": 2,
+        "max_regression_streak": 2,
+        "best_quality_score": 100.0,
+        "best_quality_timestamp": "2026-12-10T10:00:00+00:00",
+        "worst_quality_score": 50.0,
+        "worst_quality_timestamp": "2026-12-12T10:00:00+00:00",
+        "most_failing_check": {
+            "check_name": "missing_values",
+            "fail_count": 2,
+        },
+        "recurring_failure_count": 1,
+    }
+
+    output_file = tmp_path / "exports" / "quality_summary.csv"
+
+    result = export_quality_summary_csv(summary, output_file)
+
+    assert result.exists()
+
+    with result.open("r", encoding="utf-8", newline="") as file:
+        rows = list(csv.DictReader(file))
+
+    assert len(rows) == 1
+    assert rows[0]["total_snapshots"] == "3"
+    assert rows[0]["pass_count"] == "1"
+    assert rows[0]["warn_count"] == "1"
+    assert rows[0]["fail_count"] == "1"
+    assert rows[0]["regression_count"] == "2"
+    assert rows[0]["most_failing_check"] == "missing_values"
+    assert rows[0]["recurring_failure_count"] == "1"

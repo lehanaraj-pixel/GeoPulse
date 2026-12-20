@@ -569,6 +569,38 @@ def export_recurring_failures_csv(trend_data, output_path):
 
     return output_path
 
+def export_quality_summary_csv(summary, output_path):
+    """Export overall quality summary metrics to a CSV file."""
+
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    status_distribution = summary.get("status_distribution", {})
+    most_failing_check = summary.get("most_failing_check") or {}
+
+    row = {
+        "total_snapshots": summary.get("total_snapshots"),
+        "pass_count": status_distribution.get("PASS", 0),
+        "warn_count": status_distribution.get("WARN", 0),
+        "fail_count": status_distribution.get("FAIL", 0),
+        "regression_count": summary.get("regression_count"),
+        "max_regression_streak": summary.get("max_regression_streak"),
+        "best_quality_score": summary.get("best_quality_score"),
+        "best_quality_timestamp": summary.get("best_quality_timestamp"),
+        "worst_quality_score": summary.get("worst_quality_score"),
+        "worst_quality_timestamp": summary.get("worst_quality_timestamp"),
+        "most_failing_check": most_failing_check.get("check_name"),
+        "most_failing_check_count": most_failing_check.get("fail_count"),
+        "recurring_failure_count": summary.get("recurring_failure_count")
+    }
+
+    with output_path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=row.keys())
+        writer.writeheader()
+        writer.writerow(row)
+
+    return output_path
+
 
 if __name__ == "__main__":
     result = generate_trend_report(
